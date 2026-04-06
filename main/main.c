@@ -1,113 +1,210 @@
-#include <stdio.h>
+#include <string.h>
+#include <inttypes.h>
+
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
-#include "nvs_flash.h"
+#include "freertos/queue.h"
+
+#include "esp_event.h"
 #include "esp_log.h"
+#include "esp_netif.h"
+#include "esp_now.h"
+#include "esp_system.h"
+#include "esp_timer.h"
+#include "esp_wifi.h"
+#include "nvs_flash.h"
 
-#include "wifi_manager.h"
-#include "thingsboard_client.h"
+#include "driver/gpio.h"
 
-static const char *TAG = "main_app";
+#define ESPNOW_CHANNEL  1
+#define MY_NODE_ID      1
+#define LED_GPIO        GPIO_NUM_2
 
-// =========================
-// WiFi config
-// =========================
-#define WIFI_SSID "Technical IOT"
-#define WIFI_PASSWORD "123456789"
+static const char *TAG = "ESPNOW_SLAVE";
 
-// =========================
-// TBMQ config theo mẫu bạn đưa
-// =========================
-typedef struct
+typedef enum {
+    PKT_TYPE_CMD = 1,
+    PKT_TYPE_ACK = 2
+} packet_type_t;
+
+typedef struct __attribute__((packed)) {
+    uint8_t  type;          // PKT_TYPE_CMD
+    uint16_t msg_id;
+    uint8_t  node_id;
+    uint8_t  value;
+    uint32_t timestamp_ms;
+} espnow_cmd_packet_t;
+
+typedef struct __attribute__((packed)) {
+    uint8_t  type;          // PKT_TYPE_ACK
+    uint16_t msg_id;
+    uint8_t  node_id;
+    uint8_t  status;        // 1 = OK
+    uint32_t timestamp_ms;
+} espnow_ack_packet_t;
+
+typedef struct {
+    uint8_t src_mac[6];
+    espnow_cmd_packet_t pkt;
+} rx_event_t;
+
+static QueueHandle_t s_rx_queue = NULL;
+
+static void wifi_init_for_espnow(void)
 {
-    const char *device_id;
-    int number_device;
+    ESP_ERROR_CHECK(esp_netif_init());
+    ESP_ERROR_CHECK(esp_event_loop_create_default());
 
-    const char *mqtt_uri;
-    const char *mqtt_user;
-    const char *mqtt_pass;
-    const char *mqtt_client_id;
-} gateway_config_t;
+    wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
+    ESP_ERROR_CHECK(esp_wifi_init(&cfg));
+    ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
+    ESP_ERROR_CHECK(esp_wifi_start());
+    ESP_ERROR_CHECK(esp_wifi_set_channel(ESPNOW_CHANNEL, WIFI_SECOND_CHAN_NONE));
+}
 
-static gateway_config_t s_cfg = {
-    .device_id = "gw_000001",
-    .number_device = 1,
-
-    .mqtt_uri = "mqtt://161.248.146.170:1883",
-    .mqtt_user = "thuanphat",
-    .mqtt_pass = "",
-    .mqtt_client_id = "apm_000001",
-};
-
-static void send_data_task(void *pvParameters)
+static void led_init(void)
 {
-    int temperature = 25;
-    int humidity = 60;
+    gpio_config_t io_conf = {
+        .pin_bit_mask = 1ULL << LED_GPIO,
+        .mode = GPIO_MODE_OUTPUT,
+        .pull_up_en = GPIO_PULLUP_DISABLE,
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
+        .intr_type = GPIO_INTR_DISABLE
+    };
+    ESP_ERROR_CHECK(gpio_config(&io_conf));
+    gpio_set_level(LED_GPIO, 0);
+}
 
-    while (1)
-    {
-        if (wifi_manager_is_connected() && thingsboard_client_is_connected())
-        {
-            char payload[128];
+static void blink_led_once(void)
+{
+    gpio_set_level(LED_GPIO, 1);
+    vTaskDelay(pdMS_TO_TICKS(100));
+    gpio_set_level(LED_GPIO, 0);
+}
 
-            int pulse_raw = 12560;
-            int pulse_multiplier = 10;
-            int pulse_total = pulse_raw * pulse_multiplier;
-            const char *device_status = "ok";
+static esp_err_t ensure_peer_exists(const uint8_t *mac)
+{
+    if (esp_now_is_peer_exist(mac)) {
+        return ESP_OK;
+    }
 
-            // timestamp giả (hardcode)
-            long ts = 1730970000;
+    esp_now_peer_info_t peer = {0};
+    memcpy(peer.peer_addr, mac, ESP_NOW_ETH_ALEN);
+    peer.channel = ESPNOW_CHANNEL;
+    peer.ifidx = WIFI_IF_STA;
+    peer.encrypt = false;
 
-            snprintf(payload, sizeof(payload),
-                     "{\"ts\":%ld,\"data\":{\"pulse_raw\":%d,\"pulse_multiplier\":%d,\"pulse_total\":%d,\"device_status\":\"%s\"}}",
-                     ts,
-                     pulse_raw,
-                     pulse_multiplier,
-                     pulse_total,
-                     device_status);
+    return esp_now_add_peer(&peer);
+}
 
-            thingsboard_client_send_telemetry(payload);
+static void send_ack_to_master(const uint8_t *master_mac, uint16_t msg_id, uint8_t node_id)
+{
+    esp_err_t err = ensure_peer_exists(master_mac);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "Add peer for ACK failed: %s", esp_err_to_name(err));
+        return;
+    }
 
-            temperature++;
-            humidity++;
+    espnow_ack_packet_t ack = {
+        .type = PKT_TYPE_ACK,
+        .msg_id = msg_id,
+        .node_id = node_id,
+        .status = 1,
+        .timestamp_ms = (uint32_t)(esp_timer_get_time() / 1000ULL)
+    };
 
-            if (temperature > 35)
-                temperature = 25;
-            if (humidity > 80)
-                humidity = 60;
+    err = esp_now_send(master_mac, (const uint8_t *)&ack, sizeof(ack));
+    if (err == ESP_OK) {
+        ESP_LOGI(TAG, "ACK sent: msg_id=%u node_id=%u", ack.msg_id, ack.node_id);
+    } else {
+        ESP_LOGE(TAG, "ACK send failed: %s", esp_err_to_name(err));
+    }
+}
+
+static void espnow_recv_cb(const esp_now_recv_info_t *recv_info, const uint8_t *data, int data_len)
+{
+    if (recv_info == NULL || data == NULL || data_len != sizeof(espnow_cmd_packet_t)) {
+        return;
+    }
+
+    if (data[0] != PKT_TYPE_CMD) {
+        return;
+    }
+
+    rx_event_t evt = {0};
+    memcpy(evt.src_mac, recv_info->src_addr, 6);
+    memcpy(&evt.pkt, data, sizeof(espnow_cmd_packet_t));
+
+    BaseType_t xHigherPriorityTaskWoken = pdFALSE;
+    xQueueSendFromISR(s_rx_queue, &evt, &xHigherPriorityTaskWoken);
+
+    if (xHigherPriorityTaskWoken) {
+        portYIELD_FROM_ISR();
+    }
+}
+
+static void espnow_init_slave(void)
+{
+    ESP_ERROR_CHECK(esp_now_init());
+    ESP_ERROR_CHECK(esp_now_register_recv_cb(espnow_recv_cb));
+}
+
+static void rx_task(void *arg)
+{
+    rx_event_t evt;
+
+    while (1) {
+        if (xQueueReceive(s_rx_queue, &evt, portMAX_DELAY) == pdTRUE) {
+            ESP_LOGI(TAG,
+                     "RX from %02X:%02X:%02X:%02X:%02X:%02X | msg_id=%u node_id=%u value=%u ts=%" PRIu32,
+                     evt.src_mac[0], evt.src_mac[1], evt.src_mac[2],
+                     evt.src_mac[3], evt.src_mac[4], evt.src_mac[5],
+                     evt.pkt.msg_id, evt.pkt.node_id, evt.pkt.value, evt.pkt.timestamp_ms);
+
+            if (evt.pkt.node_id != MY_NODE_ID) {
+                ESP_LOGI(TAG, "Ignore packet: my node=%d, packet node=%d",
+                         MY_NODE_ID, evt.pkt.node_id);
+                continue;
+            }
+
+            if (evt.pkt.value == 1) {
+                ESP_LOGI(TAG, "=> Execute MODE 1 for node %d", MY_NODE_ID);
+                blink_led_once();
+            } else if (evt.pkt.value == 2) {
+                ESP_LOGI(TAG, "=> Execute MODE 2 for node %d", MY_NODE_ID);
+                blink_led_once();
+            } else {
+                ESP_LOGW(TAG, "Unknown value=%u", evt.pkt.value);
+            }
+
+            send_ack_to_master(evt.src_mac, evt.pkt.msg_id, MY_NODE_ID);
         }
-        else
-        {
-            ESP_LOGW(TAG, "WiFi or MQTT not connected yet");
-        }
-
-        vTaskDelay(pdMS_TO_TICKS(5000));
     }
 }
 
 void app_main(void)
 {
     esp_err_t ret = nvs_flash_init();
-    if (ret == ESP_ERR_NVS_NO_FREE_PAGES || ret == ESP_ERR_NVS_NEW_VERSION_FOUND)
-    {
+    if (ret == ESP_ERR_NVS_NO_FREE_PAGES || ret == ESP_ERR_NVS_NEW_VERSION_FOUND) {
         ESP_ERROR_CHECK(nvs_flash_erase());
         ret = nvs_flash_init();
     }
     ESP_ERROR_CHECK(ret);
 
-    ESP_LOGI(TAG, "System start");
+    s_rx_queue = xQueueCreate(10, sizeof(rx_event_t));
+    if (s_rx_queue == NULL) {
+        ESP_LOGE(TAG, "Failed to create queue");
+        return;
+    }
 
-    // 1. Kết nối WiFi
-    wifi_manager_init_sta(WIFI_SSID, WIFI_PASSWORD);
-    wifi_manager_wait_connected();
+    wifi_init_for_espnow();
+    led_init();
+    espnow_init_slave();
 
-    // 2. Kết nối TBMQ qua MQTT username/password/client_id
-    thingsboard_client_init(
-        s_cfg.mqtt_uri,
-        s_cfg.mqtt_user,
-        s_cfg.mqtt_pass,
-        s_cfg.mqtt_client_id);
+    uint8_t mac[6];
+    ESP_ERROR_CHECK(esp_wifi_get_mac(WIFI_IF_STA, mac));
+    ESP_LOGI(TAG, "Slave node=%d MAC=%02X:%02X:%02X:%02X:%02X:%02X",
+             MY_NODE_ID, mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
 
-    // 3. Task gửi dữ liệu định kỳ
-    xTaskCreate(send_data_task, "send_data_task", 4096, NULL, 5, NULL);
+    xTaskCreate(rx_task, "rx_task", 4096, NULL, 4, NULL);
 }
