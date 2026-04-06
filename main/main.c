@@ -1,172 +1,113 @@
 #include <stdio.h>
-#include "driver/gpio.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
-#include "freertos/queue.h"
+#include "nvs_flash.h"
+#include "esp_log.h"
 
-// ===== PIN CONFIG =====
-#define ENC_A GPIO_NUM_32
-#define ENC_B GPIO_NUM_33
+#include "wifi_manager.h"
+#include "thingsboard_client.h"
 
-#define OUT_A GPIO_NUM_22
-#define OUT_B GPIO_NUM_23
+static const char *TAG = "main_app";
 
-#define ML_PER_PULSE 5
-int total_ml = 0;
+// =========================
+// WiFi config
+// =========================
+#define WIFI_SSID "Technical IOT"
+#define WIFI_PASSWORD "123456789"
 
-// ===== SCALE =====
-#define SCALE_FACTOR 100
-#define SCALE_BASE 100
-// timer reset pulse
-
-#define TIMEOUT_MS 5000
-TickType_t last_pulse_tick = 0;
-
-// ===== STRUCT EVENT =====
+// =========================
+// TBMQ config theo mẫu bạn đưa
+// =========================
 typedef struct
 {
-    int dir;
-} enc_event_t;
+    const char *device_id;
+    int number_device;
 
-static QueueHandle_t enc_queue;
+    const char *mqtt_uri;
+    const char *mqtt_user;
+    const char *mqtt_pass;
+    const char *mqtt_client_id;
+} gateway_config_t;
 
-// ===== QUADRATURE =====
-static uint8_t quad_state = 0;
+static gateway_config_t s_cfg = {
+    .device_id = "gw_000001",
+    .number_device = 1,
 
-const uint8_t quad_table[4][2] = {
-    {0, 0}, {1, 0}, {1, 1}, {0, 1}};
+    .mqtt_uri = "mqtt://161.248.146.170:1883",
+    .mqtt_user = "thuanphat",
+    .mqtt_pass = "",
+    .mqtt_client_id = "apm_000001",
+};
 
-static inline void quad_step(int dir)
+static void send_data_task(void *pvParameters)
 {
-    if (dir > 0)
-        quad_state = (quad_state + 1) & 3;
-    else
-        quad_state = (quad_state + 3) & 3;
+    int temperature = 25;
+    int humidity = 60;
 
-    gpio_set_level(OUT_A, quad_table[quad_state][0]);
-    gpio_set_level(OUT_B, quad_table[quad_state][1]);
-}
-
-// ===== ISR =====
-static int last_A = 0;
-static int last_B = 0;
-
-void IRAM_ATTR encoder_isr(void *arg)
-{
-    int A = gpio_get_level(ENC_A);
-    int B = gpio_get_level(ENC_B);
-
-    int dir = 0;
-
-    if (A != last_A)
+    while (1)
     {
-        dir = (A == B) ? 1 : -1;
-        last_A = A;
-    }
-    else if (B != last_B)
-    {
-        dir = (A != B) ? 1 : -1;
-        last_B = B;
-    }
-
-    if (dir != 0)
-    {
-        enc_event_t evt = {.dir = dir};
-        xQueueSendFromISR(enc_queue, &evt, NULL);
-    }
-}
-
-// ===== TASK =====
-void encoder_task(void *arg)
-{
-    enc_event_t evt;
-
-    int acc = 0;
-    int in_count = 0;
-    int out_count = 0;
-
-while (1)
-{
-    if (xQueueReceive(enc_queue, &evt, pdMS_TO_TICKS(100)))
-    {
-        // có xung → xử lý như trên
-
-        last_pulse_tick = xTaskGetTickCount();
-
-        in_count += evt.dir;
-        total_ml += evt.dir * ML_PER_PULSE;
-
-        acc += evt.dir * SCALE_FACTOR;
-
-        if (acc >= SCALE_BASE)
+        if (wifi_manager_is_connected() && thingsboard_client_is_connected())
         {
-            quad_step(1);
-            acc -= SCALE_BASE;
-            out_count++;
+            char payload[128];
+
+            int pulse_raw = 12560;
+            int pulse_multiplier = 10;
+            int pulse_total = pulse_raw * pulse_multiplier;
+            const char *device_status = "ok";
+
+            // timestamp giả (hardcode)
+            long ts = 1730970000;
+
+            snprintf(payload, sizeof(payload),
+                     "{\"ts\":%ld,\"data\":{\"pulse_raw\":%d,\"pulse_multiplier\":%d,\"pulse_total\":%d,\"device_status\":\"%s\"}}",
+                     ts,
+                     pulse_raw,
+                     pulse_multiplier,
+                     pulse_total,
+                     device_status);
+
+            thingsboard_client_send_telemetry(payload);
+
+            temperature++;
+            humidity++;
+
+            if (temperature > 35)
+                temperature = 25;
+            if (humidity > 80)
+                humidity = 60;
         }
-        else if (acc <= -SCALE_BASE)
+        else
         {
-            quad_step(-1);
-            acc += SCALE_BASE;
-            out_count--;
+            ESP_LOGW(TAG, "WiFi or MQTT not connected yet");
         }
 
-        printf("IN: %d | OUT: %d | Volume: %.3f L\n",
-               in_count,
-               out_count,
-               total_ml / 1000.0);
-    }
-
-    // kiểm tra timeout 5s
-    if ((xTaskGetTickCount() - last_pulse_tick) > pdMS_TO_TICKS(TIMEOUT_MS))
-    {
-        if (in_count != 0 || out_count != 0)
-        {
-            printf("=== NEW SESSION (timeout 5s) ===\n");
-
-            in_count = 0;
-            out_count = 0;
-            total_ml = 0;
-            acc = 0;
-        }
-
-        // tránh reset liên tục
-        last_pulse_tick = xTaskGetTickCount();
+        vTaskDelay(pdMS_TO_TICKS(5000));
     }
 }
-}
 
-// ===== INIT =====
-void gpio_init_all()
-{
-    // input
-    gpio_config_t in = {
-        .mode = GPIO_MODE_INPUT,
-        .pin_bit_mask = (1ULL << ENC_A) | (1ULL << ENC_B),
-        .intr_type = GPIO_INTR_ANYEDGE};
-    gpio_config(&in);
-
-    // output
-    gpio_config_t out = {
-        .mode = GPIO_MODE_OUTPUT,
-        .pin_bit_mask = (1ULL << OUT_A) | (1ULL << OUT_B),
-    };
-    gpio_config(&out);
-
-    last_A = gpio_get_level(ENC_A);
-    last_B = gpio_get_level(ENC_B);
-
-    gpio_install_isr_service(0);
-    gpio_isr_handler_add(ENC_A, encoder_isr, NULL);
-    gpio_isr_handler_add(ENC_B, encoder_isr, NULL);
-}
-
-// ===== MAIN =====
 void app_main(void)
 {
-    enc_queue = xQueueCreate(100, sizeof(enc_event_t));
+    esp_err_t ret = nvs_flash_init();
+    if (ret == ESP_ERR_NVS_NO_FREE_PAGES || ret == ESP_ERR_NVS_NEW_VERSION_FOUND)
+    {
+        ESP_ERROR_CHECK(nvs_flash_erase());
+        ret = nvs_flash_init();
+    }
+    ESP_ERROR_CHECK(ret);
 
-    gpio_init_all();
+    ESP_LOGI(TAG, "System start");
 
-    xTaskCreate(encoder_task, "encoder_task", 4096, NULL, 5, NULL);
+    // 1. Kết nối WiFi
+    wifi_manager_init_sta(WIFI_SSID, WIFI_PASSWORD);
+    wifi_manager_wait_connected();
+
+    // 2. Kết nối TBMQ qua MQTT username/password/client_id
+    thingsboard_client_init(
+        s_cfg.mqtt_uri,
+        s_cfg.mqtt_user,
+        s_cfg.mqtt_pass,
+        s_cfg.mqtt_client_id);
+
+    // 3. Task gửi dữ liệu định kỳ
+    xTaskCreate(send_data_task, "send_data_task", 4096, NULL, 5, NULL);
 }
