@@ -20,6 +20,12 @@
 #include "wifi_manager.h"
 #include "thingsboard_client.h"
 
+#include <stdlib.h>
+#include "cJSON.h"
+
+#define TBMQ_CMD_TOPIC "tbmq/gw_pulse_001/node_001/command"
+#define TBMQ_ACK_TOPIC "tbmq/gw_pulse_001/node_001/ack"
+
 static const char *TAG = "main_app";
 
 // =====================================================
@@ -27,8 +33,8 @@ static const char *TAG = "main_app";
 // =====================================================
 
 // WiFi
-#define WIFI_SSID               "Technical IOT"
-#define WIFI_PASSWORD           "123456789"
+#define WIFI_SSID "Technical IOT"
+#define WIFI_PASSWORD "123456789"
 
 // TBMQ
 typedef struct
@@ -51,59 +57,66 @@ static gateway_config_t s_cfg = {
 };
 
 // Encoder input
-#define ENC_A                   GPIO_NUM_32
-#define ENC_B                   GPIO_NUM_33
+#define ENC_A GPIO_NUM_32
+#define ENC_B GPIO_NUM_33
 
 // Quadrature output
-#define OUT_A                   GPIO_NUM_22
-#define OUT_B                   GPIO_NUM_23
+#define OUT_A GPIO_NUM_22
+#define OUT_B GPIO_NUM_23
 
 // LED
-#define LED_GPIO                GPIO_NUM_2
+#define LED_GPIO GPIO_NUM_2
 
 // Scale / volume
-#define ML_PER_PULSE            5
-#define SCALE_FACTOR            100
-#define SCALE_BASE              100
+#define ML_PER_PULSE 5
+#define SCALE_FACTOR_DEFAULT 100
+#define SCALE_BASE_DEFAULT 100
+
+static volatile int g_scale_factor = SCALE_FACTOR_DEFAULT;
+static volatile int g_scale_base = SCALE_BASE_DEFAULT;
 
 // Timing
-#define TIMEOUT_MS              5000
-#define PULSE_BUSY_GAP_MS       10
-#define TELEMETRY_PERIOD_MS     5000
+#define TIMEOUT_MS 5000
+#define PULSE_BUSY_GAP_MS 10
+#define TELEMETRY_PERIOD_MS 5000
 
 // ESPNOW
-#define MY_NODE_ID              1
+#define MY_NODE_ID 1
 
 // Core
-#define CORE_NET                0
-#define CORE_ENCODER            1
+#define CORE_NET 0
+#define CORE_ENCODER 1
 
 // =====================================================
 // ===================== ESPNOW TYPES ===================
 // =====================================================
 
-typedef enum {
+typedef enum
+{
     PKT_TYPE_CMD = 1,
     PKT_TYPE_ACK = 2
 } packet_type_t;
 
-typedef struct __attribute__((packed)) {
-    uint8_t  type;
+typedef struct __attribute__((packed))
+{
+    uint8_t type;
     uint16_t msg_id;
-    uint8_t  node_id;
-    uint8_t  value;
+    uint8_t node_id;
+    uint8_t value;
     uint32_t timestamp_ms;
 } espnow_cmd_packet_t;
 
-typedef struct __attribute__((packed)) {
-    uint8_t  type;
+typedef struct __attribute__((packed))
+{
+    uint8_t type;
     uint16_t msg_id;
-    uint8_t  node_id;
-    uint8_t  status;
+    uint8_t node_id;
+    uint8_t status;
     uint32_t timestamp_ms;
 } espnow_ack_packet_t;
 
-typedef struct {
+typedef struct
+{
     uint8_t src_mac[6];
     espnow_cmd_packet_t pkt;
 } rx_event_t;
@@ -114,10 +127,10 @@ typedef struct {
 
 typedef struct
 {
-    volatile int in_count;      // số bước vào đã nhận
-    volatile int out_count;     // số bước quadrature đã phát
-    volatile int total_ml;      // ml tích lũy
-    volatile int acc;           // bộ tích scale
+    volatile int in_count;  // số bước vào đã nhận
+    volatile int out_count; // số bước quadrature đã phát
+    volatile int total_ml;  // ml tích lũy
+    volatile int acc;       // bộ tích scale
 } pulse_live_t;
 
 static pulse_live_t g_pulse = {0};
@@ -135,8 +148,7 @@ static const uint8_t quad_table[4][2] = {
     {0, 0},
     {1, 0},
     {1, 1},
-    {0, 1}
-};
+    {0, 1}};
 
 // encoder last states
 static volatile int last_A = 0;
@@ -148,9 +160,12 @@ static volatile int last_B = 0;
 
 static inline int IRAM_ATTR gpio_get_level_fast(gpio_num_t pin)
 {
-    if (pin < 32) {
+    if (pin < 32)
+    {
         return (GPIO.in >> pin) & 0x1;
-    } else {
+    }
+    else
+    {
         return (GPIO.in1.data >> (pin - 32)) & 0x1;
     }
 }
@@ -160,8 +175,14 @@ static inline void IRAM_ATTR gpio_set_level_fast_out22_23(int a, int b)
     uint32_t set_mask = 0;
     uint32_t clr_mask = 0;
 
-    if (a) set_mask |= (1U << OUT_A); else clr_mask |= (1U << OUT_A);
-    if (b) set_mask |= (1U << OUT_B); else clr_mask |= (1U << OUT_B);
+    if (a)
+        set_mask |= (1U << OUT_A);
+    else
+        clr_mask |= (1U << OUT_A);
+    if (b)
+        set_mask |= (1U << OUT_B);
+    else
+        clr_mask |= (1U << OUT_B);
 
     GPIO.out_w1ts = set_mask;
     GPIO.out_w1tc = clr_mask;
@@ -169,16 +190,18 @@ static inline void IRAM_ATTR gpio_set_level_fast_out22_23(int a, int b)
 
 static inline void IRAM_ATTR quad_step_fast(int dir)
 {
-    if (dir > 0) {
+    if (dir > 0)
+    {
         quad_state = (quad_state + 1) & 0x03;
-    } else {
+    }
+    else
+    {
         quad_state = (quad_state + 3) & 0x03;
     }
 
     gpio_set_level_fast_out22_23(
         quad_table[quad_state][0],
-        quad_table[quad_state][1]
-    );
+        quad_table[quad_state][1]);
 }
 
 // =====================================================
@@ -198,8 +221,7 @@ static void led_init(void)
         .mode = GPIO_MODE_OUTPUT,
         .pull_up_en = GPIO_PULLUP_DISABLE,
         .pull_down_en = GPIO_PULLDOWN_DISABLE,
-        .intr_type = GPIO_INTR_DISABLE
-    };
+        .intr_type = GPIO_INTR_DISABLE};
     ESP_ERROR_CHECK(gpio_config(&io_conf));
     gpio_set_level(LED_GPIO, 0);
 }
@@ -225,8 +247,7 @@ static void pulse_reset_all(void)
 
     gpio_set_level_fast_out22_23(
         quad_table[quad_state][0],
-        quad_table[quad_state][1]
-    );
+        quad_table[quad_state][1]);
 
     last_A = gpio_get_level_fast(ENC_A);
     last_B = gpio_get_level_fast(ENC_B);
@@ -247,8 +268,7 @@ static void gpio_init_all(void)
         .mode = GPIO_MODE_INPUT,
         .pull_up_en = GPIO_PULLUP_DISABLE,
         .pull_down_en = GPIO_PULLDOWN_DISABLE,
-        .intr_type = GPIO_INTR_ANYEDGE
-    };
+        .intr_type = GPIO_INTR_ANYEDGE};
     ESP_ERROR_CHECK(gpio_config(&in));
 
     gpio_config_t out = {
@@ -256,8 +276,7 @@ static void gpio_init_all(void)
         .mode = GPIO_MODE_OUTPUT,
         .pull_up_en = GPIO_PULLUP_DISABLE,
         .pull_down_en = GPIO_PULLDOWN_DISABLE,
-        .intr_type = GPIO_INTR_DISABLE
-    };
+        .intr_type = GPIO_INTR_DISABLE};
     ESP_ERROR_CHECK(gpio_config(&out));
 
     last_A = gpio_get_level_fast(ENC_A);
@@ -265,8 +284,7 @@ static void gpio_init_all(void)
 
     gpio_set_level_fast_out22_23(
         quad_table[quad_state][0],
-        quad_table[quad_state][1]
-    );
+        quad_table[quad_state][1]);
 
     ESP_ERROR_CHECK(gpio_install_isr_service(ESP_INTR_FLAG_IRAM));
 }
@@ -282,15 +300,19 @@ static void IRAM_ATTR encoder_isr(void *arg)
 
     int dir = 0;
 
-    if (A != last_A) {
+    if (A != last_A)
+    {
         dir = (A == B) ? 1 : -1;
         last_A = A;
-    } else if (B != last_B) {
+    }
+    else if (B != last_B)
+    {
         dir = (A != B) ? 1 : -1;
         last_B = B;
     }
 
-    if (dir == 0) {
+    if (dir == 0)
+    {
         return;
     }
 
@@ -301,15 +323,21 @@ static void IRAM_ATTR encoder_isr(void *arg)
     g_pulse.total_ml += dir * ML_PER_PULSE;
 
     // scale và PHÁT NGAY quadrature output
-    g_pulse.acc += dir * SCALE_FACTOR;
+    int scale_factor = g_scale_factor;
+    int scale_base = g_scale_base;
 
-    if (g_pulse.acc >= SCALE_BASE) {
+    g_pulse.acc += dir * scale_factor;
+
+    if (g_pulse.acc >= scale_base)
+    {
         quad_step_fast(1);
-        g_pulse.acc -= SCALE_BASE;
+        g_pulse.acc -= scale_base;
         g_pulse.out_count++;
-    } else if (g_pulse.acc <= -SCALE_BASE) {
+    }
+    else if (g_pulse.acc <= -scale_base)
+    {
         quad_step_fast(-1);
-        g_pulse.acc += SCALE_BASE;
+        g_pulse.acc += scale_base;
         g_pulse.out_count--;
     }
 }
@@ -320,7 +348,8 @@ static void IRAM_ATTR encoder_isr(void *arg)
 
 static esp_err_t ensure_peer_exists(const uint8_t *mac)
 {
-    if (esp_now_is_peer_exist(mac)) {
+    if (esp_now_is_peer_exist(mac))
+    {
         return ESP_OK;
     }
 
@@ -340,7 +369,8 @@ static esp_err_t ensure_peer_exists(const uint8_t *mac)
 static void send_ack_to_master(const uint8_t *master_mac, uint16_t msg_id, uint8_t node_id)
 {
     esp_err_t err = ensure_peer_exists(master_mac);
-    if (err != ESP_OK) {
+    if (err != ESP_OK)
+    {
         ESP_LOGE(TAG, "Add peer for ACK failed: %s", esp_err_to_name(err));
         return;
     }
@@ -350,26 +380,29 @@ static void send_ack_to_master(const uint8_t *master_mac, uint16_t msg_id, uint8
         .msg_id = msg_id,
         .node_id = node_id,
         .status = 1,
-        .timestamp_ms = (uint32_t)(esp_timer_get_time() / 1000ULL)
-    };
+        .timestamp_ms = (uint32_t)(esp_timer_get_time() / 1000ULL)};
 
     err = esp_now_send(master_mac, (const uint8_t *)&ack, sizeof(ack));
-    if (err != ESP_OK) {
+    if (err != ESP_OK)
+    {
         ESP_LOGE(TAG, "ACK send failed: %s", esp_err_to_name(err));
     }
 }
 
 static void espnow_recv_cb(const esp_now_recv_info_t *recv_info, const uint8_t *data, int data_len)
 {
-    if (recv_info == NULL || data == NULL || data_len != sizeof(espnow_cmd_packet_t)) {
+    if (recv_info == NULL || data == NULL || data_len != sizeof(espnow_cmd_packet_t))
+    {
         return;
     }
 
-    if (data[0] != PKT_TYPE_CMD) {
+    if (data[0] != PKT_TYPE_CMD)
+    {
         return;
     }
 
-    if (s_rx_queue == NULL) {
+    if (s_rx_queue == NULL)
+    {
         return;
     }
 
@@ -379,7 +412,8 @@ static void espnow_recv_cb(const esp_now_recv_info_t *recv_info, const uint8_t *
 
     BaseType_t hp_task_woken = pdFALSE;
     xQueueSendFromISR(s_rx_queue, &evt, &hp_task_woken);
-    if (hp_task_woken) {
+    if (hp_task_woken)
+    {
         portYIELD_FROM_ISR();
     }
 }
@@ -408,26 +442,27 @@ static void espnow_init_slave(void)
 
 static void handle_mode_command(uint8_t value)
 {
-    switch (value) {
-        case 1:
-            ESP_LOGI(TAG, "ESPNOW CMD => MODE 1");
-            blink_led_once(80);
-            break;
+    switch (value)
+    {
+    case 1:
+        ESP_LOGI(TAG, "ESPNOW CMD => MODE 1");
+        blink_led_once(80);
+        break;
 
-        case 2:
-            ESP_LOGI(TAG, "ESPNOW CMD => MODE 2");
-            blink_led_once(80);
-            break;
+    case 2:
+        ESP_LOGI(TAG, "ESPNOW CMD => MODE 2");
+        blink_led_once(80);
+        break;
 
-        case 9:
-            ESP_LOGI(TAG, "ESPNOW CMD => RESET SESSION");
-            g_request_reset_session = true;
-            blink_led_once(120);
-            break;
+    case 9:
+        ESP_LOGI(TAG, "ESPNOW CMD => RESET SESSION");
+        g_request_reset_session = true;
+        blink_led_once(120);
+        break;
 
-        default:
-            ESP_LOGW(TAG, "Unknown ESPNOW value=%u", value);
-            break;
+    default:
+        ESP_LOGW(TAG, "Unknown ESPNOW value=%u", value);
+        break;
     }
 }
 
@@ -439,17 +474,23 @@ static void encoder_maint_task(void *arg)
 {
     g_last_pulse_tick = xTaskGetTickCount();
 
-    while (1) {
-        if (g_request_reset_session) {
+    while (1)
+    {
+        if (g_request_reset_session)
+        {
             pulse_reset_all();
             g_request_reset_session = false;
         }
 
-        if ((xTaskGetTickCount() - g_last_pulse_tick) > pdMS_TO_TICKS(TIMEOUT_MS)) {
+        if ((xTaskGetTickCount() - g_last_pulse_tick) > pdMS_TO_TICKS(TIMEOUT_MS))
+        {
             if (g_pulse.in_count != 0 || g_pulse.out_count != 0 ||
-                g_pulse.total_ml != 0 || g_pulse.acc != 0) {
+                g_pulse.total_ml != 0 || g_pulse.acc != 0)
+            {
                 pulse_reset_all();
-            } else {
+            }
+            else
+            {
                 g_last_pulse_tick = xTaskGetTickCount();
             }
         }
@@ -466,14 +507,18 @@ static void rx_task(void *arg)
 {
     rx_event_t evt;
 
-    while (1) {
-        if (xQueueReceive(s_rx_queue, &evt, portMAX_DELAY) == pdTRUE) {
+    while (1)
+    {
+        if (xQueueReceive(s_rx_queue, &evt, portMAX_DELAY) == pdTRUE)
+        {
 
-            while (encoder_is_busy()) {
+            while (encoder_is_busy())
+            {
                 vTaskDelay(pdMS_TO_TICKS(1));
             }
 
-            if (evt.pkt.node_id != MY_NODE_ID) {
+            if (evt.pkt.node_id != MY_NODE_ID)
+            {
                 continue;
             }
 
@@ -485,19 +530,21 @@ static void rx_task(void *arg)
 
 static void send_data_task(void *pvParameters)
 {
-    while (1) {
-        if (wifi_manager_is_connected() && thingsboard_client_is_connected()) {
+    while (1)
+    {
+        if (wifi_manager_is_connected() && thingsboard_client_is_connected())
+        {
 
             // snapshot nhanh, chấp nhận sai số tức thời rất nhỏ nếu đang có cạnh
-            int in_count   = g_pulse.in_count;
-            int out_count  = g_pulse.out_count;
-            int total_ml   = g_pulse.total_ml;
+            int in_count = g_pulse.in_count;
+            int out_count = g_pulse.out_count;
+            int total_ml = g_pulse.total_ml;
 
             char payload[256];
 
             int pulse_raw = in_count;
-            int pulse_multiplier = ML_PER_PULSE;   // ml/pulse
-            int pulse_total = total_ml;            // ml
+            int pulse_multiplier = g_scale_base; // ml/pulse
+            int pulse_total = total_ml;          // ml
             const char *device_status = "ok";
             long ts = 1730970000;
 
@@ -511,7 +558,9 @@ static void send_data_task(void *pvParameters)
                      device_status);
 
             thingsboard_client_send_telemetry(payload);
-        } else {
+        }
+        else
+        {
             ESP_LOGW(TAG, "WiFi or MQTT not connected yet");
         }
 
@@ -521,7 +570,8 @@ static void send_data_task(void *pvParameters)
 
 static void monitor_task(void *arg)
 {
-    while (1) {
+    while (1)
+    {
         ESP_LOGI(TAG, "Pulse monitor | in=%d out=%d ml=%d acc=%d",
                  g_pulse.in_count,
                  g_pulse.out_count,
@@ -531,6 +581,105 @@ static void monitor_task(void *arg)
         vTaskDelay(pdMS_TO_TICKS(5000));
     }
 }
+static long get_ts_sec(void)
+{
+    return (long)(esp_timer_get_time() / 1000000ULL);
+}
+
+static void publish_ack_ok(const char *ack_to)
+{
+    char payload[160];
+    snprintf(payload, sizeof(payload),
+             "{\"ts\":%ld,\"ack_to\":\"%s\",\"result\":\"ok\"}",
+             get_ts_sec(), ack_to);
+
+    thingsboard_client_publish(TBMQ_ACK_TOPIC, payload, 1, 0);
+}
+
+static void publish_ack_error(const char *ack_to, const char *desc)
+{
+    char payload[256];
+    snprintf(payload, sizeof(payload),
+             "{\"ts\":%ld,\"ack_to\":\"%s\",\"result\":\"error\",\"description\":\"%s\"}",
+             get_ts_sec(), ack_to, desc);
+
+    thingsboard_client_publish(TBMQ_ACK_TOPIC, payload, 1, 0);
+}
+static void handle_set_pulse_multiplier_cmd(cJSON *param)
+{
+    if (param == NULL) {
+        publish_ack_error("set_pulse_multiplier", "missing param");
+        return;
+    }
+
+    cJSON *multiplier = cJSON_GetObjectItem(param, "multiplier");
+    if (!cJSON_IsNumber(multiplier)) {
+        publish_ack_error("set_pulse_multiplier", "invalid multiplier");
+        return;
+    }
+
+    int new_multiplier = multiplier->valueint;
+
+    if (new_multiplier <= 0 || new_multiplier > 100000) {
+        publish_ack_error("set_pulse_multiplier", "invalid multiplier");
+        return;
+    }
+
+    // Theo yêu cầu của bạn: multiplier command sẽ đổi SCALE_BASE runtime
+    g_scale_base = new_multiplier;
+
+    ESP_LOGI(TAG, "Updated g_scale_base = %d", g_scale_base);
+    publish_ack_ok("set_pulse_multiplier");
+}
+
+static void process_command_message(const char *topic, const char *data, int data_len)
+{
+    if (topic == NULL || data == NULL || data_len <= 0) {
+        return;
+    }
+
+    if (strcmp(topic, TBMQ_CMD_TOPIC) != 0) {
+        return;
+    }
+
+    char *json_buf = calloc(1, data_len + 1);
+    if (json_buf == NULL) {
+        publish_ack_error("unknown", "no memory");
+        return;
+    }
+
+    memcpy(json_buf, data, data_len);
+    json_buf[data_len] = '\0';
+
+    cJSON *root = cJSON_Parse(json_buf);
+    free(json_buf);
+
+    if (root == NULL) {
+        publish_ack_error("unknown", "invalid json");
+        return;
+    }
+
+    cJSON *cmd = cJSON_GetObjectItem(root, "cmd");
+    cJSON *param = cJSON_GetObjectItem(root, "param");
+
+    if (!cJSON_IsString(cmd) || cmd->valuestring == NULL) {
+        cJSON_Delete(root);
+        publish_ack_error("unknown", "missing cmd");
+        return;
+    }
+
+    if (strcmp(cmd->valuestring, "set_pulse_multiplier") == 0) {
+        handle_set_pulse_multiplier_cmd(param);
+    } else {
+        publish_ack_error(cmd->valuestring, "unsupported cmd");
+    }
+
+    cJSON_Delete(root);
+}
+static void tbmq_message_callback(const char *topic, const char *data, int data_len)
+{
+    process_command_message(topic, data, data_len);
+}
 
 // =====================================================
 // ======================== MAIN ========================
@@ -539,7 +688,8 @@ static void monitor_task(void *arg)
 void app_main(void)
 {
     esp_err_t ret = nvs_flash_init();
-    if (ret == ESP_ERR_NVS_NO_FREE_PAGES || ret == ESP_ERR_NVS_NEW_VERSION_FOUND) {
+    if (ret == ESP_ERR_NVS_NO_FREE_PAGES || ret == ESP_ERR_NVS_NEW_VERSION_FOUND)
+    {
         ESP_ERROR_CHECK(nvs_flash_erase());
         ret = nvs_flash_init();
     }
@@ -548,7 +698,8 @@ void app_main(void)
     ESP_LOGI(TAG, "System start");
 
     s_rx_queue = xQueueCreate(16, sizeof(rx_event_t));
-    if (s_rx_queue == NULL) {
+    if (s_rx_queue == NULL)
+    {
         ESP_LOGE(TAG, "Create rx queue failed");
         return;
     }
@@ -569,6 +720,8 @@ void app_main(void)
         s_cfg.mqtt_user,
         s_cfg.mqtt_pass,
         s_cfg.mqtt_client_id);
+        thingsboard_client_set_message_callback(tbmq_message_callback);
+thingsboard_client_subscribe(TBMQ_CMD_TOPIC, 1);
 
     xTaskCreatePinnedToCore(encoder_maint_task, "encoder_maint_task", 3072, NULL, 8, NULL, CORE_ENCODER);
     xTaskCreatePinnedToCore(rx_task, "rx_task", 4096, NULL, 4, NULL, CORE_NET);

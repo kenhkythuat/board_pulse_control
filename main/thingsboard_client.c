@@ -9,8 +9,16 @@ static const char *TAG = "tb_client";
 static esp_mqtt_client_handle_t s_mqtt_client = NULL;
 static bool s_mqtt_connected = false;
 
-// Topic telemetry, bạn có thể đổi nếu hệ thống TBMQ của bạn yêu cầu topic khác
+// Topic telemetry mặc định
 static const char *TB_TELEMETRY_TOPIC = "tbmq/gw_pulse_001/node_001/telemetry";
+
+// lưu callback app đăng ký
+static thingsboard_message_cb_t s_message_cb = NULL;
+
+// nếu muốn auto subscribe lại sau reconnect thì lưu topic ở đây
+#define MAX_SUB_TOPIC_LEN 128
+static char s_sub_topic[MAX_SUB_TOPIC_LEN] = {0};
+static int s_sub_qos = 1;
 
 static void mqtt_event_handler(void *handler_args,
                                esp_event_base_t base,
@@ -23,6 +31,12 @@ static void mqtt_event_handler(void *handler_args,
         case MQTT_EVENT_CONNECTED:
             s_mqtt_connected = true;
             ESP_LOGI(TAG, "MQTT connected");
+
+            // auto subscribe lại sau reconnect nếu đã có topic
+            if (s_sub_topic[0] != '\0') {
+                int msg_id = esp_mqtt_client_subscribe(s_mqtt_client, s_sub_topic, s_sub_qos);
+                ESP_LOGI(TAG, "Re-subscribed topic=%s msg_id=%d", s_sub_topic, msg_id);
+            }
             break;
 
         case MQTT_EVENT_DISCONNECTED:
@@ -30,8 +44,31 @@ static void mqtt_event_handler(void *handler_args,
             ESP_LOGW(TAG, "MQTT disconnected");
             break;
 
+        case MQTT_EVENT_SUBSCRIBED:
+            ESP_LOGI(TAG, "MQTT subscribed, msg_id=%d", event->msg_id);
+            break;
+
         case MQTT_EVENT_PUBLISHED:
             ESP_LOGI(TAG, "MQTT published, msg_id=%d", event->msg_id);
+            break;
+
+        case MQTT_EVENT_DATA:
+            ESP_LOGI(TAG, "MQTT data received, topic_len=%d data_len=%d",
+                     event->topic_len, event->data_len);
+
+            if (s_message_cb != NULL && event->topic != NULL && event->data != NULL) {
+                char topic_buf[128] = {0};
+                int copy_len = event->topic_len;
+
+                if (copy_len >= (int)sizeof(topic_buf)) {
+                    copy_len = sizeof(topic_buf) - 1;
+                }
+
+                memcpy(topic_buf, event->topic, copy_len);
+                topic_buf[copy_len] = '\0';
+
+                s_message_cb(topic_buf, event->data, event->data_len);
+            }
             break;
 
         case MQTT_EVENT_ERROR:
@@ -108,4 +145,79 @@ int thingsboard_client_send_telemetry(const char *json_payload)
     }
 
     return msg_id;
+}
+
+int thingsboard_client_publish(const char *topic,
+                               const char *payload,
+                               int qos,
+                               int retain)
+{
+    if (s_mqtt_client == NULL) {
+        ESP_LOGE(TAG, "MQTT client is NULL");
+        return -1;
+    }
+
+    if (!s_mqtt_connected) {
+        ESP_LOGW(TAG, "MQTT not connected, skip publish topic=%s", topic ? topic : "NULL");
+        return -1;
+    }
+
+    if (topic == NULL || payload == NULL) {
+        ESP_LOGE(TAG, "Invalid publish args");
+        return -1;
+    }
+
+    int msg_id = esp_mqtt_client_publish(
+        s_mqtt_client,
+        topic,
+        payload,
+        0,
+        qos,
+        retain
+    );
+
+    if (msg_id < 0) {
+        ESP_LOGE(TAG, "Failed to publish topic=%s", topic);
+    } else {
+        ESP_LOGI(TAG, "Published topic=%s payload=%s", topic, payload);
+    }
+
+    return msg_id;
+}
+
+int thingsboard_client_subscribe(const char *topic, int qos)
+{
+    if (s_mqtt_client == NULL) {
+        ESP_LOGE(TAG, "MQTT client is NULL");
+        return -1;
+    }
+
+    if (topic == NULL) {
+        ESP_LOGE(TAG, "Subscribe topic is NULL");
+        return -1;
+    }
+
+    // lưu lại để reconnect auto subscribe lại
+    memset(s_sub_topic, 0, sizeof(s_sub_topic));
+    strncpy(s_sub_topic, topic, sizeof(s_sub_topic) - 1);
+    s_sub_qos = qos;
+
+    if (!s_mqtt_connected) {
+        ESP_LOGW(TAG, "MQTT not connected yet, subscribe will be done after connect");
+        return 0;
+    }
+
+    int msg_id = esp_mqtt_client_subscribe(s_mqtt_client, topic, qos);
+    if (msg_id < 0) {
+        ESP_LOGE(TAG, "Failed to subscribe topic=%s", topic);
+    } else {
+        ESP_LOGI(TAG, "Subscribe requested topic=%s msg_id=%d", topic, msg_id);
+    }
+
+    return msg_id;
+}
+
+void thingsboard_client_set_message_callback(thingsboard_message_cb_t cb)
+{
+    s_message_cb = cb;
 }
