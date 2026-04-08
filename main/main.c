@@ -8,6 +8,7 @@
 #include "freertos/queue.h"
 
 #include "nvs_flash.h"
+#include "nvs.h"
 #include "esp_log.h"
 #include "esp_err.h"
 #include "esp_timer.h"
@@ -71,10 +72,23 @@ static gateway_config_t s_cfg = {
 #define ML_PER_PULSE 5
 #define SCALE_FACTOR_DEFAULT 100
 #define SCALE_BASE_DEFAULT 100
+#define MODE_COUNT 3
+#define MODE_INDEX_MIN 1
+#define MODE_INDEX_MAX MODE_COUNT
+#define MODE_1_MULTIPLIER_DEFAULT 100
+#define MODE_2_MULTIPLIER_DEFAULT 90
+#define MODE_3_MULTIPLIER_DEFAULT 95
+#define CURRENT_MODE_DEFAULT 1
+#define NVS_NAMESPACE "pulse_cfg"
 
 static volatile int g_scale_factor = SCALE_FACTOR_DEFAULT;
 static volatile int g_scale_base = SCALE_BASE_DEFAULT;
 static portMUX_TYPE g_pulse_mux = portMUX_INITIALIZER_UNLOCKED;
+static int g_mode_multipliers[MODE_COUNT] = {
+    MODE_1_MULTIPLIER_DEFAULT,
+    MODE_2_MULTIPLIER_DEFAULT,
+    MODE_3_MULTIPLIER_DEFAULT};
+static volatile int g_current_mode = CURRENT_MODE_DEFAULT;
 
 // Timing
 #define TIMEOUT_MS 5000
@@ -264,6 +278,139 @@ static void pulse_scale_set(int factor, int base)
     g_scale_factor = factor;
     g_scale_base = base;
     portEXIT_CRITICAL(&g_pulse_mux);
+}
+
+static bool is_valid_mode_index(int mode)
+{
+    return mode >= MODE_INDEX_MIN && mode <= MODE_INDEX_MAX;
+}
+
+static bool is_valid_multiplier_percent(int multiplier)
+{
+    return multiplier > 0 && multiplier <= 100000;
+}
+
+static esp_err_t save_mode_multiplier_to_nvs(int mode, int multiplier)
+{
+    if (!is_valid_mode_index(mode))
+    {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    nvs_handle_t handle;
+    esp_err_t err = nvs_open(NVS_NAMESPACE, NVS_READWRITE, &handle);
+    if (err != ESP_OK)
+    {
+        return err;
+    }
+
+    char key[16];
+    snprintf(key, sizeof(key), "mode_%d_mul", mode);
+    err = nvs_set_i32(handle, key, multiplier);
+    if (err == ESP_OK)
+    {
+        err = nvs_commit(handle);
+    }
+    nvs_close(handle);
+    return err;
+}
+
+static esp_err_t save_current_mode_to_nvs(int mode)
+{
+    if (!is_valid_mode_index(mode))
+    {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    nvs_handle_t handle;
+    esp_err_t err = nvs_open(NVS_NAMESPACE, NVS_READWRITE, &handle);
+    if (err != ESP_OK)
+    {
+        return err;
+    }
+
+    err = nvs_set_i32(handle, "current_mode", mode);
+    if (err == ESP_OK)
+    {
+        err = nvs_commit(handle);
+    }
+    nvs_close(handle);
+    return err;
+}
+
+static void apply_mode_scale(int mode)
+{
+    int multiplier = g_mode_multipliers[mode - 1];
+    pulse_scale_set(multiplier, 100);
+}
+
+static void load_mode_config_from_nvs(void)
+{
+    nvs_handle_t handle;
+    esp_err_t err = nvs_open(NVS_NAMESPACE, NVS_READWRITE, &handle);
+    if (err != ESP_OK)
+    {
+        ESP_LOGW(TAG, "NVS open failed, using defaults: %s", esp_err_to_name(err));
+        apply_mode_scale(g_current_mode);
+        return;
+    }
+
+    for (int mode = MODE_INDEX_MIN; mode <= MODE_INDEX_MAX; mode++)
+    {
+        char key[16];
+        int32_t value = g_mode_multipliers[mode - 1];
+        snprintf(key, sizeof(key), "mode_%d_mul", mode);
+        err = nvs_get_i32(handle, key, &value);
+        if (err == ESP_OK && is_valid_multiplier_percent((int)value))
+        {
+            g_mode_multipliers[mode - 1] = (int)value;
+        }
+    }
+
+    int32_t current_mode = g_current_mode;
+    err = nvs_get_i32(handle, "current_mode", &current_mode);
+    if (err == ESP_OK && is_valid_mode_index((int)current_mode))
+    {
+        g_current_mode = (int)current_mode;
+    }
+
+    nvs_close(handle);
+    apply_mode_scale(g_current_mode);
+
+    ESP_LOGI(TAG, "Loaded mode config | current=%d m1=%d m2=%d m3=%d",
+             g_current_mode,
+             g_mode_multipliers[0],
+             g_mode_multipliers[1],
+             g_mode_multipliers[2]);
+}
+
+static esp_err_t set_current_mode(int mode)
+{
+    if (!is_valid_mode_index(mode))
+    {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    g_current_mode = mode;
+    apply_mode_scale(mode);
+    return save_current_mode_to_nvs(mode);
+}
+
+static esp_err_t set_mode_multiplier_percent(int mode, int multiplier)
+{
+    if (!is_valid_mode_index(mode) || !is_valid_multiplier_percent(multiplier))
+    {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    g_mode_multipliers[mode - 1] = multiplier;
+
+    if (g_current_mode == mode)
+    {
+        apply_mode_scale(mode);
+    }
+
+    return save_mode_multiplier_to_nvs(mode, multiplier);
 }
 
 // =====================================================
@@ -456,15 +603,23 @@ static void espnow_init_slave(void)
 
 static void handle_mode_command(uint8_t value)
 {
+    esp_err_t err = ESP_OK;
+
     switch (value)
     {
     case 1:
-        ESP_LOGI(TAG, "ESPNOW CMD => MODE 1");
-        blink_led_once(80);
-        break;
-
     case 2:
-        ESP_LOGI(TAG, "ESPNOW CMD => MODE 2");
+    case 3:
+        err = set_current_mode((int)value);
+        if (err != ESP_OK)
+        {
+            ESP_LOGE(TAG, "Set mode %u failed: %s", value, esp_err_to_name(err));
+            break;
+        }
+
+        ESP_LOGI(TAG, "ESPNOW CMD => MODE %u | scale=%d/100",
+                 value,
+                 g_mode_multipliers[value - 1]);
         blink_led_once(80);
         break;
 
@@ -554,21 +709,25 @@ static void send_data_task(void *pvParameters)
             int out_count = g_pulse.out_count;
             int total_ml = g_pulse.total_ml;
 
-            char payload[256];
+            char payload[320];
 
             int pulse_raw = in_count;
-            int pulse_multiplier = (g_scale_factor * 100) / g_scale_base; // percent
+            int pulse_multiplier = g_mode_multipliers[g_current_mode - 1]; // percent
             int pulse_total = total_ml;          // ml
             const char *device_status = "ok";
             long ts = 1730970000;
 
             snprintf(payload, sizeof(payload),
-                     "{\"ts\":%ld,\"data\":{\"pulse_raw\":%d,\"pulse_multiplier\":%d,\"pulse_total\":%d,\"out_count\":%d,\"device_status\":\"%s\"}}",
+                     "{\"ts\":%ld,\"data\":{\"pulse_raw\":%d,\"pulse_multiplier\":%d,\"pulse_total\":%d,\"out_count\":%d,\"current_mode\":%d,\"mode_1_multiplier\":%d,\"mode_2_multiplier\":%d,\"mode_3_multiplier\":%d,\"device_status\":\"%s\"}}",
                      ts,
                      pulse_raw,
                      pulse_multiplier,
                      pulse_total,
                      out_count,
+                     g_current_mode,
+                     g_mode_multipliers[0],
+                     g_mode_multipliers[1],
+                     g_mode_multipliers[2],
                      device_status);
 
             thingsboard_client_send_telemetry(payload);
@@ -586,7 +745,8 @@ static void monitor_task(void *arg)
 {
     while (1)
     {
-        ESP_LOGI(TAG, "Pulse monitor | in=%d out=%d ml=%d acc=%d scale=%d/%d",
+        ESP_LOGI(TAG, "Pulse monitor | mode=%d in=%d out=%d ml=%d acc=%d scale=%d/%d",
+                 g_current_mode,
                  g_pulse.in_count,
                  g_pulse.out_count,
                  g_pulse.total_ml,
@@ -621,67 +781,35 @@ static void publish_ack_error(const char *ack_to, const char *desc)
 
     thingsboard_client_publish(TBMQ_ACK_TOPIC, payload, 1, 0);
 }
-static void handle_set_pulse_multiplier_cmd(cJSON *param)
+static void handle_set_mode_pulse_multiplier_cmd(int mode, const char *ack_to, cJSON *param)
 {
     if (param == NULL) {
-        publish_ack_error("set_pulse_multiplier", "missing param");
+        publish_ack_error(ack_to, "missing param");
         return;
     }
-
     cJSON *multiplier = cJSON_GetObjectItem(param, "multiplier");
     if (!cJSON_IsNumber(multiplier)) {
-        publish_ack_error("set_pulse_multiplier", "invalid multiplier");
+        publish_ack_error(ack_to, "invalid multiplier");
         return;
     }
-
     int new_multiplier = multiplier->valueint;
-
-    if (new_multiplier <= 0 || new_multiplier > 100000) {
-        publish_ack_error("set_pulse_multiplier", "invalid multiplier");
+    if (!is_valid_multiplier_percent(new_multiplier)) {
+        publish_ack_error(ack_to, "invalid multiplier");
         return;
     }
-
-    // MQTT/web gui sends integer percent, for example 98 means 98/100.
-    pulse_scale_set(new_multiplier, 100);
-
-    ESP_LOGI(TAG, "Updated pulse scale = %d/%d", g_scale_factor, g_scale_base);
-    publish_ack_ok("set_pulse_multiplier");
-}
-
-static void handle_set_pulse_scale_cmd(cJSON *param)
-{
-    if (param == NULL) {
-        publish_ack_error("set_pulse_scale", "missing param");
+    esp_err_t err = set_mode_multiplier_percent(mode, new_multiplier);
+    if (err != ESP_OK) {
+        publish_ack_error(ack_to, "save mode config failed");
         return;
     }
-
-    cJSON *factor = cJSON_GetObjectItem(param, "factor");
-    cJSON *base = cJSON_GetObjectItem(param, "base");
-    cJSON *percent = cJSON_GetObjectItem(param, "percent");
-
-    int new_factor = 0;
-    int new_base = 0;
-
-    if (cJSON_IsNumber(factor) && cJSON_IsNumber(base)) {
-        new_factor = factor->valueint;
-        new_base = base->valueint;
-    } else if (cJSON_IsNumber(percent)) {
-        new_factor = percent->valueint;
-        new_base = 100;
-    } else {
-        publish_ack_error("set_pulse_scale", "need factor/base or percent");
-        return;
-    }
-
-    if (new_factor < 0 || new_base <= 0 || new_factor > 100000 || new_base > 100000) {
-        publish_ack_error("set_pulse_scale", "invalid scale");
-        return;
-    }
-
-    pulse_scale_set(new_factor, new_base);
-
-    ESP_LOGI(TAG, "Updated pulse scale = %d/%d", g_scale_factor, g_scale_base);
-    publish_ack_ok("set_pulse_scale");
+    ESP_LOGI(TAG,
+             "Updated mode %d multiplier = %d%% | current_mode=%d scale=%d/%d",
+             mode,
+             g_mode_multipliers[mode - 1],
+             g_current_mode,
+             g_scale_factor,
+             g_scale_base);
+    publish_ack_ok(ack_to);
 }
 
 static void process_command_message(const char *topic, const char *data, int data_len)
@@ -720,10 +848,12 @@ static void process_command_message(const char *topic, const char *data, int dat
         return;
     }
 
-    if (strcmp(cmd->valuestring, "set_pulse_multiplier") == 0) {
-        handle_set_pulse_multiplier_cmd(param);
-    } else if (strcmp(cmd->valuestring, "set_pulse_scale") == 0) {
-        handle_set_pulse_scale_cmd(param);
+    if (strcmp(cmd->valuestring, "mode_1_set_pulse_multiplier") == 0) {
+        handle_set_mode_pulse_multiplier_cmd(1, "mode_1_set_pulse_multiplier", param);
+    } else if (strcmp(cmd->valuestring, "mode_2_set_pulse_multiplier") == 0) {
+        handle_set_mode_pulse_multiplier_cmd(2, "mode_2_set_pulse_multiplier", param);
+    } else if (strcmp(cmd->valuestring, "mode_3_set_pulse_multiplier") == 0) {
+        handle_set_mode_pulse_multiplier_cmd(3, "mode_3_set_pulse_multiplier", param);
     } else {
         publish_ack_error(cmd->valuestring, "unsupported cmd");
     }
@@ -750,6 +880,8 @@ void app_main(void)
     ESP_ERROR_CHECK(ret);
 
     ESP_LOGI(TAG, "System start");
+
+    load_mode_config_from_nvs();
 
     s_rx_queue = xQueueCreate(16, sizeof(rx_event_t));
     if (s_rx_queue == NULL)
@@ -782,6 +914,7 @@ thingsboard_client_subscribe(TBMQ_CMD_TOPIC, 1);
     xTaskCreatePinnedToCore(send_data_task, "send_data_task", 4096, NULL, 3, NULL, CORE_NET);
     xTaskCreatePinnedToCore(monitor_task, "monitor_task", 3072, NULL, 1, NULL, CORE_NET);
 }
+
 
 
 
