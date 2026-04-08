@@ -69,7 +69,8 @@ static gateway_config_t s_cfg = {
 #define LED_GPIO GPIO_NUM_2
 
 // Scale / volume
-#define ML_PER_PULSE 5
+#define ML_PER_PULSE_NUM 25
+#define ML_PER_PULSE_DEN 10
 #define SCALE_FACTOR_DEFAULT 100
 #define SCALE_BASE_DEFAULT 100
 #define MODE_COUNT 3
@@ -227,6 +228,16 @@ static inline bool encoder_is_busy(void)
 {
     TickType_t now = xTaskGetTickCount();
     return (now - g_last_pulse_tick) < pdMS_TO_TICKS(PULSE_BUSY_GAP_MS);
+}
+
+static inline int pulse_count_to_ml(int pulse_count)
+{
+    if (pulse_count >= 0)
+    {
+        return (pulse_count * ML_PER_PULSE_NUM) / ML_PER_PULSE_DEN;
+    }
+
+    return -(((-pulse_count) * ML_PER_PULSE_NUM) / ML_PER_PULSE_DEN);
 }
 
 static void led_init(void)
@@ -476,7 +487,7 @@ static void IRAM_ATTR encoder_isr(void *arg)
 
     // cập nhật input
     g_pulse.in_count += dir;
-    g_pulse.total_ml += dir * ML_PER_PULSE;
+    g_pulse.total_ml = pulse_count_to_ml(g_pulse.in_count);
 
     // scale và PHÁT NGAY quadrature output
     int scale_factor;
