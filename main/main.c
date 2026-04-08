@@ -74,6 +74,7 @@ static gateway_config_t s_cfg = {
 
 static volatile int g_scale_factor = SCALE_FACTOR_DEFAULT;
 static volatile int g_scale_base = SCALE_BASE_DEFAULT;
+static portMUX_TYPE g_pulse_mux = portMUX_INITIALIZER_UNLOCKED;
 
 // Timing
 #define TIMEOUT_MS 5000
@@ -257,6 +258,14 @@ static void pulse_reset_all(void)
     gpio_intr_enable(ENC_B);
 }
 
+static void pulse_scale_set(int factor, int base)
+{
+    portENTER_CRITICAL(&g_pulse_mux);
+    g_scale_factor = factor;
+    g_scale_base = base;
+    portEXIT_CRITICAL(&g_pulse_mux);
+}
+
 // =====================================================
 // ===================== GPIO INIT ======================
 // =====================================================
@@ -323,8 +332,13 @@ static void IRAM_ATTR encoder_isr(void *arg)
     g_pulse.total_ml += dir * ML_PER_PULSE;
 
     // scale và PHÁT NGAY quadrature output
-    int scale_factor = g_scale_factor;
-    int scale_base = g_scale_base;
+    int scale_factor;
+    int scale_base;
+    portENTER_CRITICAL_ISR(&g_pulse_mux);
+    scale_factor = g_scale_factor;
+    scale_base = g_scale_base;
+    portEXIT_CRITICAL_ISR(&g_pulse_mux);
+
 
     g_pulse.acc += dir * scale_factor;
 
@@ -543,7 +557,7 @@ static void send_data_task(void *pvParameters)
             char payload[256];
 
             int pulse_raw = in_count;
-            int pulse_multiplier = g_scale_base; // ml/pulse
+            int pulse_multiplier = (g_scale_factor * 100) / g_scale_base; // percent
             int pulse_total = total_ml;          // ml
             const char *device_status = "ok";
             long ts = 1730970000;
@@ -572,11 +586,13 @@ static void monitor_task(void *arg)
 {
     while (1)
     {
-        ESP_LOGI(TAG, "Pulse monitor | in=%d out=%d ml=%d acc=%d",
+        ESP_LOGI(TAG, "Pulse monitor | in=%d out=%d ml=%d acc=%d scale=%d/%d",
                  g_pulse.in_count,
                  g_pulse.out_count,
                  g_pulse.total_ml,
-                 g_pulse.acc);
+                 g_pulse.acc,
+                 g_scale_factor,
+                 g_scale_base);
 
         vTaskDelay(pdMS_TO_TICKS(5000));
     }
@@ -625,11 +641,47 @@ static void handle_set_pulse_multiplier_cmd(cJSON *param)
         return;
     }
 
-    // Theo yêu cầu của bạn: multiplier command sẽ đổi SCALE_BASE runtime
-    g_scale_base = new_multiplier;
+    // MQTT/web gui sends integer percent, for example 98 means 98/100.
+    pulse_scale_set(new_multiplier, 100);
 
-    ESP_LOGI(TAG, "Updated g_scale_base = %d", g_scale_base);
+    ESP_LOGI(TAG, "Updated pulse scale = %d/%d", g_scale_factor, g_scale_base);
     publish_ack_ok("set_pulse_multiplier");
+}
+
+static void handle_set_pulse_scale_cmd(cJSON *param)
+{
+    if (param == NULL) {
+        publish_ack_error("set_pulse_scale", "missing param");
+        return;
+    }
+
+    cJSON *factor = cJSON_GetObjectItem(param, "factor");
+    cJSON *base = cJSON_GetObjectItem(param, "base");
+    cJSON *percent = cJSON_GetObjectItem(param, "percent");
+
+    int new_factor = 0;
+    int new_base = 0;
+
+    if (cJSON_IsNumber(factor) && cJSON_IsNumber(base)) {
+        new_factor = factor->valueint;
+        new_base = base->valueint;
+    } else if (cJSON_IsNumber(percent)) {
+        new_factor = percent->valueint;
+        new_base = 100;
+    } else {
+        publish_ack_error("set_pulse_scale", "need factor/base or percent");
+        return;
+    }
+
+    if (new_factor < 0 || new_base <= 0 || new_factor > 100000 || new_base > 100000) {
+        publish_ack_error("set_pulse_scale", "invalid scale");
+        return;
+    }
+
+    pulse_scale_set(new_factor, new_base);
+
+    ESP_LOGI(TAG, "Updated pulse scale = %d/%d", g_scale_factor, g_scale_base);
+    publish_ack_ok("set_pulse_scale");
 }
 
 static void process_command_message(const char *topic, const char *data, int data_len)
@@ -670,6 +722,8 @@ static void process_command_message(const char *topic, const char *data, int dat
 
     if (strcmp(cmd->valuestring, "set_pulse_multiplier") == 0) {
         handle_set_pulse_multiplier_cmd(param);
+    } else if (strcmp(cmd->valuestring, "set_pulse_scale") == 0) {
+        handle_set_pulse_scale_cmd(param);
     } else {
         publish_ack_error(cmd->valuestring, "unsupported cmd");
     }
@@ -728,3 +782,6 @@ thingsboard_client_subscribe(TBMQ_CMD_TOPIC, 1);
     xTaskCreatePinnedToCore(send_data_task, "send_data_task", 4096, NULL, 3, NULL, CORE_NET);
     xTaskCreatePinnedToCore(monitor_task, "monitor_task", 3072, NULL, 1, NULL, CORE_NET);
 }
+
+
+
