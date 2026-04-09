@@ -80,6 +80,9 @@ static gateway_config_t s_cfg = {
 #define MODE_2_MULTIPLIER_DEFAULT 90
 #define MODE_3_MULTIPLIER_DEFAULT 95
 #define CURRENT_MODE_DEFAULT 1
+#define MODE_1_TIMER_SEC_DEFAULT 0
+#define MODE_2_TIMER_SEC_DEFAULT 0
+#define MODE_3_TIMER_SEC_DEFAULT 0
 #define NVS_NAMESPACE "pulse_cfg"
 
 static volatile int g_scale_factor = SCALE_FACTOR_DEFAULT;
@@ -89,12 +92,17 @@ static int g_mode_multipliers[MODE_COUNT] = {
     MODE_1_MULTIPLIER_DEFAULT,
     MODE_2_MULTIPLIER_DEFAULT,
     MODE_3_MULTIPLIER_DEFAULT};
+static int g_mode_timers_sec[MODE_COUNT] = {
+    MODE_1_TIMER_SEC_DEFAULT,
+    MODE_2_TIMER_SEC_DEFAULT,
+    MODE_3_TIMER_SEC_DEFAULT};
 static volatile int g_current_mode = CURRENT_MODE_DEFAULT;
+static volatile TickType_t g_mode_enter_tick = 0;
 
 // Timing
 #define TIMEOUT_MS 5000
 #define PULSE_BUSY_GAP_MS 10
-#define TELEMETRY_PERIOD_MS 5000
+#define KEEP_ALIVE_PERIOD_MS 60000
 
 // ESPNOW
 #define MY_NODE_ID 1
@@ -152,6 +160,16 @@ typedef struct
 static pulse_live_t g_pulse = {0};
 
 static QueueHandle_t s_rx_queue = NULL;
+
+typedef struct
+{
+    int in_count;
+    int out_count;
+    int total_ml;
+} pulse_session_snapshot_t;
+
+static void publish_pulse_session_telemetry(const pulse_session_snapshot_t *snapshot);
+static void publish_keep_alive_telemetry(void);
 
 static volatile TickType_t g_last_pulse_tick = 0;
 static volatile bool g_request_reset_session = false;
@@ -301,6 +319,11 @@ static bool is_valid_multiplier_percent(int multiplier)
     return multiplier > 0 && multiplier <= 100000;
 }
 
+static bool is_valid_mode_timer_sec(int timer_sec)
+{
+    return timer_sec >= 0 && timer_sec <= 86400;
+}
+
 static esp_err_t save_mode_multiplier_to_nvs(int mode, int multiplier)
 {
     if (!is_valid_mode_index(mode))
@@ -349,6 +372,31 @@ static esp_err_t save_current_mode_to_nvs(int mode)
     return err;
 }
 
+static esp_err_t save_mode_timer_to_nvs(int mode, int timer_sec)
+{
+    if (!is_valid_mode_index(mode))
+    {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    nvs_handle_t handle;
+    esp_err_t err = nvs_open(NVS_NAMESPACE, NVS_READWRITE, &handle);
+    if (err != ESP_OK)
+    {
+        return err;
+    }
+
+    char key[20];
+    snprintf(key, sizeof(key), "mode_%d_timer", mode);
+    err = nvs_set_i32(handle, key, timer_sec);
+    if (err == ESP_OK)
+    {
+        err = nvs_commit(handle);
+    }
+    nvs_close(handle);
+    return err;
+}
+
 static void apply_mode_scale(int mode)
 {
     int multiplier = g_mode_multipliers[mode - 1];
@@ -368,13 +416,21 @@ static void load_mode_config_from_nvs(void)
 
     for (int mode = MODE_INDEX_MIN; mode <= MODE_INDEX_MAX; mode++)
     {
-        char key[16];
+        char key[20];
         int32_t value = g_mode_multipliers[mode - 1];
         snprintf(key, sizeof(key), "mode_%d_mul", mode);
         err = nvs_get_i32(handle, key, &value);
         if (err == ESP_OK && is_valid_multiplier_percent((int)value))
         {
             g_mode_multipliers[mode - 1] = (int)value;
+        }
+
+        value = g_mode_timers_sec[mode - 1];
+        snprintf(key, sizeof(key), "mode_%d_timer", mode);
+        err = nvs_get_i32(handle, key, &value);
+        if (err == ESP_OK && is_valid_mode_timer_sec((int)value))
+        {
+            g_mode_timers_sec[mode - 1] = (int)value;
         }
     }
 
@@ -387,12 +443,16 @@ static void load_mode_config_from_nvs(void)
 
     nvs_close(handle);
     apply_mode_scale(g_current_mode);
+    g_mode_enter_tick = xTaskGetTickCount();
 
-    ESP_LOGI(TAG, "Loaded mode config | current=%d m1=%d m2=%d m3=%d",
+    ESP_LOGI(TAG, "Loaded mode config | current=%d m1=%d m2=%d m3=%d t1=%d t2=%d t3=%d",
              g_current_mode,
              g_mode_multipliers[0],
              g_mode_multipliers[1],
-             g_mode_multipliers[2]);
+             g_mode_multipliers[2],
+             g_mode_timers_sec[0],
+             g_mode_timers_sec[1],
+             g_mode_timers_sec[2]);
 }
 
 static esp_err_t set_current_mode(int mode)
@@ -403,6 +463,7 @@ static esp_err_t set_current_mode(int mode)
     }
 
     g_current_mode = mode;
+    g_mode_enter_tick = xTaskGetTickCount();
     apply_mode_scale(mode);
     return save_current_mode_to_nvs(mode);
 }
@@ -422,6 +483,17 @@ static esp_err_t set_mode_multiplier_percent(int mode, int multiplier)
     }
 
     return save_mode_multiplier_to_nvs(mode, multiplier);
+}
+
+static esp_err_t set_mode_timer_sec(int mode, int timer_sec)
+{
+    if (!is_valid_mode_index(mode) || !is_valid_mode_timer_sec(timer_sec))
+    {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    g_mode_timers_sec[mode - 1] = timer_sec;
+    return save_mode_timer_to_nvs(mode, timer_sec);
 }
 
 // =====================================================
@@ -496,7 +568,6 @@ static void IRAM_ATTR encoder_isr(void *arg)
     scale_factor = g_scale_factor;
     scale_base = g_scale_base;
     portEXIT_CRITICAL_ISR(&g_pulse_mux);
-
 
     g_pulse.acc += dir * scale_factor;
 
@@ -667,11 +738,38 @@ static void encoder_maint_task(void *arg)
             if (g_pulse.in_count != 0 || g_pulse.out_count != 0 ||
                 g_pulse.total_ml != 0 || g_pulse.acc != 0)
             {
+                pulse_session_snapshot_t snapshot = {
+                    .in_count = g_pulse.in_count,
+                    .out_count = g_pulse.out_count,
+                    .total_ml = g_pulse.total_ml};
+
+                ESP_LOGI(TAG, "Pulse session done | mode=%d in=%d out=%d ml=%d scale=%d/%d",
+                         g_current_mode,
+                         snapshot.in_count,
+                         snapshot.out_count,
+                         snapshot.total_ml,
+                         g_scale_factor,
+                         g_scale_base);
+
+                publish_pulse_session_telemetry(&snapshot);
                 pulse_reset_all();
             }
             else
             {
                 g_last_pulse_tick = xTaskGetTickCount();
+            }
+        }
+
+        if (g_current_mode == 3 && g_mode_timers_sec[2] > 0)
+        {
+            TickType_t elapsed = xTaskGetTickCount() - g_mode_enter_tick;
+            if (elapsed >= pdMS_TO_TICKS(g_mode_timers_sec[2] * 1000))
+            {
+                ESP_LOGI(TAG, "Mode 3 timeout after %d s, switching back to mode 2", g_mode_timers_sec[2]);
+                if (set_current_mode(2) != ESP_OK)
+                {
+                    ESP_LOGE(TAG, "Auto switch mode 3 -> mode 2 failed");
+                }
             }
         }
 
@@ -708,64 +806,12 @@ static void rx_task(void *arg)
     }
 }
 
-static void send_data_task(void *pvParameters)
+static void keep_alive_task(void *arg)
 {
     while (1)
     {
-        if (wifi_manager_is_connected() && thingsboard_client_is_connected())
-        {
-
-            // snapshot nhanh, chấp nhận sai số tức thời rất nhỏ nếu đang có cạnh
-            int in_count = g_pulse.in_count;
-            int out_count = g_pulse.out_count;
-            int total_ml = g_pulse.total_ml;
-
-            char payload[320];
-
-            int pulse_raw = in_count;
-            int pulse_multiplier = g_mode_multipliers[g_current_mode - 1]; // percent
-            int pulse_total = total_ml;          // ml
-            const char *device_status = "ok";
-            long ts = 1730970000;
-
-            snprintf(payload, sizeof(payload),
-                     "{\"ts\":%ld,\"data\":{\"pulse_raw\":%d,\"pulse_multiplier\":%d,\"pulse_total\":%d,\"out_count\":%d,\"current_mode\":%d,\"mode_1_multiplier\":%d,\"mode_2_multiplier\":%d,\"mode_3_multiplier\":%d,\"device_status\":\"%s\"}}",
-                     ts,
-                     pulse_raw,
-                     pulse_multiplier,
-                     pulse_total,
-                     out_count,
-                     g_current_mode,
-                     g_mode_multipliers[0],
-                     g_mode_multipliers[1],
-                     g_mode_multipliers[2],
-                     device_status);
-
-            thingsboard_client_send_telemetry(payload);
-        }
-        else
-        {
-            ESP_LOGW(TAG, "WiFi or MQTT not connected yet");
-        }
-
-        vTaskDelay(pdMS_TO_TICKS(TELEMETRY_PERIOD_MS));
-    }
-}
-
-static void monitor_task(void *arg)
-{
-    while (1)
-    {
-        ESP_LOGI(TAG, "Pulse monitor | mode=%d in=%d out=%d ml=%d acc=%d scale=%d/%d",
-                 g_current_mode,
-                 g_pulse.in_count,
-                 g_pulse.out_count,
-                 g_pulse.total_ml,
-                 g_pulse.acc,
-                 g_scale_factor,
-                 g_scale_base);
-
-        vTaskDelay(pdMS_TO_TICKS(5000));
+        publish_keep_alive_telemetry();
+        vTaskDelay(pdMS_TO_TICKS(KEEP_ALIVE_PERIOD_MS));
     }
 }
 static long get_ts_sec(void)
@@ -791,6 +837,59 @@ static void publish_ack_error(const char *ack_to, const char *desc)
              get_ts_sec(), ack_to, desc);
 
     thingsboard_client_publish(TBMQ_ACK_TOPIC, payload, 1, 0);
+}
+
+static void publish_pulse_session_telemetry(const pulse_session_snapshot_t *snapshot)
+{
+    if (snapshot == NULL)
+    {
+        return;
+    }
+
+    if (!wifi_manager_is_connected() || !thingsboard_client_is_connected())
+    {
+        ESP_LOGW(TAG, "Skip session telemetry: WiFi or MQTT not connected");
+        return;
+    }
+
+    char payload[320];
+    int pulse_multiplier = g_mode_multipliers[g_current_mode - 1];
+    const char *device_status = "ok";
+
+    // Omitting ts lets the server assign the authoritative timestamp.
+    snprintf(payload, sizeof(payload),
+             "{\"data\":{\"pulse_raw\":%d,\"pulse_multiplier\":%d,\"pulse_total\":%d,\"out_count\":%d,\"current_mode\":%d,\"mode_1_multiplier\":%d,\"mode_2_multiplier\":%d,\"mode_3_multiplier\":%d,\"device_status\":\"%s\"}}",
+             snapshot->in_count,
+             pulse_multiplier,
+             snapshot->total_ml,
+             snapshot->out_count,
+             g_current_mode,
+             g_mode_multipliers[0],
+             g_mode_multipliers[1],
+             g_mode_multipliers[2],
+             device_status);
+
+    thingsboard_client_send_telemetry(payload);
+}
+
+static void publish_keep_alive_telemetry(void)
+{
+    if (!wifi_manager_is_connected() || !thingsboard_client_is_connected())
+    {
+        ESP_LOGW(TAG, "Skip keep-alive telemetry: WiFi or MQTT not connected");
+        return;
+    }
+
+    char payload[192];
+    int pulse_multiplier = g_mode_multipliers[g_current_mode - 1];
+
+    // Omitting ts lets the server assign the authoritative timestamp.
+    snprintf(payload, sizeof(payload),
+             "{\"data\":{\"keep_alive\":1,\"pulse_multiplier\":%d,\"current_mode\":%d,\"device_status\":\"ok\"}}",
+             pulse_multiplier,
+             g_current_mode);
+
+    thingsboard_client_send_telemetry(payload);
 }
 static void handle_set_mode_pulse_multiplier_cmd(int mode, const char *ack_to, cJSON *param)
 {
@@ -820,6 +919,35 @@ static void handle_set_mode_pulse_multiplier_cmd(int mode, const char *ack_to, c
              g_current_mode,
              g_scale_factor,
              g_scale_base);
+    publish_ack_ok(ack_to);
+}
+
+static void handle_set_mode_timer_cmd(int mode, const char *ack_to, cJSON *param)
+{
+    if (param == NULL) {
+        publish_ack_error(ack_to, "missing param");
+        return;
+    }
+
+    cJSON *multiplier = cJSON_GetObjectItem(param, "multiplier");
+    if (!cJSON_IsNumber(multiplier)) {
+        publish_ack_error(ack_to, "invalid multiplier");
+        return;
+    }
+
+    int new_time_sec = multiplier->valueint;
+    if (!is_valid_mode_timer_sec(new_time_sec)) {
+        publish_ack_error(ack_to, "invalid multiplier");
+        return;
+    }
+
+    esp_err_t err = set_mode_timer_sec(mode, new_time_sec);
+    if (err != ESP_OK) {
+        publish_ack_error(ack_to, "save mode timer failed");
+        return;
+    }
+
+    ESP_LOGI(TAG, "Updated mode %d timer = %d s", mode, g_mode_timers_sec[mode - 1]);
     publish_ack_ok(ack_to);
 }
 
@@ -865,6 +993,12 @@ static void process_command_message(const char *topic, const char *data, int dat
         handle_set_mode_pulse_multiplier_cmd(2, "mode_2_set_pulse_multiplier", param);
     } else if (strcmp(cmd->valuestring, "mode_3_set_pulse_multiplier") == 0) {
         handle_set_mode_pulse_multiplier_cmd(3, "mode_3_set_pulse_multiplier", param);
+    } else if (strcmp(cmd->valuestring, "set_timer_mode_1") == 0) {
+        handle_set_mode_timer_cmd(1, "set_timer_mode_1", param);
+    } else if (strcmp(cmd->valuestring, "set_timer_mode_2") == 0) {
+        handle_set_mode_timer_cmd(2, "set_timer_mode_2", param);
+    } else if (strcmp(cmd->valuestring, "set_timer_mode_3") == 0) {
+        handle_set_mode_timer_cmd(3, "set_timer_mode_3", param);
     } else {
         publish_ack_error(cmd->valuestring, "unsupported cmd");
     }
@@ -922,8 +1056,7 @@ thingsboard_client_subscribe(TBMQ_CMD_TOPIC, 1);
 
     xTaskCreatePinnedToCore(encoder_maint_task, "encoder_maint_task", 3072, NULL, 8, NULL, CORE_ENCODER);
     xTaskCreatePinnedToCore(rx_task, "rx_task", 4096, NULL, 4, NULL, CORE_NET);
-    xTaskCreatePinnedToCore(send_data_task, "send_data_task", 4096, NULL, 3, NULL, CORE_NET);
-    xTaskCreatePinnedToCore(monitor_task, "monitor_task", 3072, NULL, 1, NULL, CORE_NET);
+    xTaskCreatePinnedToCore(keep_alive_task, "keep_alive_task", 3072, NULL, 3, NULL, CORE_NET);
 }
 
 
