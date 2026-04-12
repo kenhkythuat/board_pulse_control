@@ -16,6 +16,8 @@ void thingsboard_client_init(const char *broker_uri,
                              const char *password,
                              const char *client_id);
 
+void thingsboard_client_configure_telemetry_topic(void);
+
 bool thingsboard_client_is_connected(void);
 
 int thingsboard_client_send_telemetry(const char *json_payload);

@@ -4,13 +4,14 @@
 #include "mqtt_client.h"
 #include "esp_log.h"
 #include "esp_event.h"
+#include "board_identity.h"
 
 static const char *TAG = "tb_client";
 static esp_mqtt_client_handle_t s_mqtt_client = NULL;
 static bool s_mqtt_connected = false;
 
 // Topic telemetry mặc định
-static const char *TB_TELEMETRY_TOPIC = "tbmq/gw_pulse_001/node_001/telemetry";
+static char s_telemetry_topic[BOARD_TOPIC_MAX_LEN] = {0};
 
 // lưu callback app đăng ký
 static thingsboard_message_cb_t s_message_cb = NULL;
@@ -19,6 +20,18 @@ static thingsboard_message_cb_t s_message_cb = NULL;
 #define MAX_SUB_TOPIC_LEN 128
 static char s_sub_topic[MAX_SUB_TOPIC_LEN] = {0};
 static int s_sub_qos = 1;
+
+void thingsboard_client_configure_telemetry_topic(void)
+{
+    int written = board_topic_build(s_telemetry_topic, sizeof(s_telemetry_topic), "telemetry");
+    if (written < 0 || written >= (int)sizeof(s_telemetry_topic)) {
+        ESP_LOGE(TAG, "Telemetry topic build failed");
+        s_telemetry_topic[0] = '\0';
+        return;
+    }
+
+    ESP_LOGI(TAG, "Telemetry topic=%s", s_telemetry_topic);
+}
 
 static void mqtt_event_handler(void *handler_args,
                                esp_event_base_t base,
@@ -129,9 +142,14 @@ int thingsboard_client_send_telemetry(const char *json_payload)
         return -1;
     }
 
+    if (s_telemetry_topic[0] == '\0') {
+        ESP_LOGE(TAG, "Telemetry topic is empty");
+        return -1;
+    }
+
     int msg_id = esp_mqtt_client_publish(
         s_mqtt_client,
-        TB_TELEMETRY_TOPIC,
+        s_telemetry_topic,
         json_payload,
         0,
         1,

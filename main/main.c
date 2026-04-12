@@ -20,14 +20,14 @@
 
 #include "wifi_manager.h"
 #include "thingsboard_client.h"
+#include "board_identity.h"
 
 #include <stdlib.h>
 #include "cJSON.h"
 
-#define TBMQ_CMD_TOPIC "tbmq/gw_pulse_001/node_001/command"
-#define TBMQ_ACK_TOPIC "tbmq/gw_pulse_001/node_001/ack"
-
 static const char *TAG = "main_app";
+static char s_tbmq_cmd_topic[BOARD_TOPIC_MAX_LEN] = {0};
+static char s_tbmq_ack_topic[BOARD_TOPIC_MAX_LEN] = {0};
 
 // =====================================================
 // ===================== USER CONFIG ====================
@@ -49,7 +49,7 @@ typedef struct
 } gateway_config_t;
 
 static gateway_config_t s_cfg = {
-    .device_id = "gw_000001",
+    .device_id = BOARD_DEVICE_ID,
     .number_device = 1,
     .mqtt_uri = "mqtt://161.248.146.170:1883",
     .mqtt_user = "thuanphat",
@@ -105,7 +105,6 @@ static volatile TickType_t g_mode_enter_tick = 0;
 #define KEEP_ALIVE_PERIOD_MS 60000
 
 // ESPNOW
-#define MY_NODE_ID 1
 
 // Core
 #define CORE_NET 0
@@ -170,6 +169,7 @@ typedef struct
 
 static void publish_pulse_session_telemetry(const pulse_session_snapshot_t *snapshot);
 static void publish_keep_alive_telemetry(void);
+static bool build_runtime_topics(void);
 
 static volatile TickType_t g_last_pulse_tick = 0;
 static volatile bool g_request_reset_session = false;
@@ -675,7 +675,7 @@ static void espnow_init_slave(void)
 
     ESP_LOGI(TAG,
              "ESPNOW ready | node=%d | MAC=%02X:%02X:%02X:%02X:%02X:%02X | ch=%u",
-             MY_NODE_ID,
+             BOARD_NODE_ID,
              mac[0], mac[1], mac[2], mac[3], mac[4], mac[5], ch);
 }
 
@@ -795,13 +795,13 @@ static void rx_task(void *arg)
                 vTaskDelay(pdMS_TO_TICKS(1));
             }
 
-            if (evt.pkt.node_id != MY_NODE_ID)
+            if (evt.pkt.node_id != BOARD_NODE_ID)
             {
                 continue;
             }
 
             handle_mode_command(evt.pkt.value);
-            send_ack_to_master(evt.src_mac, evt.pkt.msg_id, MY_NODE_ID);
+            send_ack_to_master(evt.src_mac, evt.pkt.msg_id, BOARD_NODE_ID);
         }
     }
 }
@@ -826,7 +826,7 @@ static void publish_ack_ok(const char *ack_to)
              "{\"ts\":%ld,\"ack_to\":\"%s\",\"result\":\"ok\"}",
              get_ts_sec(), ack_to);
 
-    thingsboard_client_publish(TBMQ_ACK_TOPIC, payload, 1, 0);
+    thingsboard_client_publish(s_tbmq_ack_topic, payload, 1, 0);
 }
 
 static void publish_ack_error(const char *ack_to, const char *desc)
@@ -836,7 +836,7 @@ static void publish_ack_error(const char *ack_to, const char *desc)
              "{\"ts\":%ld,\"ack_to\":\"%s\",\"result\":\"error\",\"description\":\"%s\"}",
              get_ts_sec(), ack_to, desc);
 
-    thingsboard_client_publish(TBMQ_ACK_TOPIC, payload, 1, 0);
+    thingsboard_client_publish(s_tbmq_ack_topic, payload, 1, 0);
 }
 
 static void publish_pulse_session_telemetry(const pulse_session_snapshot_t *snapshot)
@@ -870,6 +870,24 @@ static void publish_pulse_session_telemetry(const pulse_session_snapshot_t *snap
              device_status);
 
     thingsboard_client_send_telemetry(payload);
+}
+
+static bool build_runtime_topics(void)
+{
+    int cmd_written = board_topic_build(s_tbmq_cmd_topic, sizeof(s_tbmq_cmd_topic), "command");
+    int ack_written = board_topic_build(s_tbmq_ack_topic, sizeof(s_tbmq_ack_topic), "ack");
+
+    if (cmd_written < 0 || cmd_written >= (int)sizeof(s_tbmq_cmd_topic) ||
+        ack_written < 0 || ack_written >= (int)sizeof(s_tbmq_ack_topic))
+    {
+        ESP_LOGE(TAG, "Failed to build MQTT topics");
+        return false;
+    }
+
+    ESP_LOGI(TAG, "Configured board identity | device=%s node=%03d", BOARD_DEVICE_ID, BOARD_NODE_ID);
+    ESP_LOGI(TAG, "Command topic=%s", s_tbmq_cmd_topic);
+    ESP_LOGI(TAG, "Ack topic=%s", s_tbmq_ack_topic);
+    return true;
 }
 
 static void publish_keep_alive_telemetry(void)
@@ -957,7 +975,7 @@ static void process_command_message(const char *topic, const char *data, int dat
         return;
     }
 
-    if (strcmp(topic, TBMQ_CMD_TOPIC) != 0) {
+    if (strcmp(topic, s_tbmq_cmd_topic) != 0) {
         return;
     }
 
@@ -1026,6 +1044,11 @@ void app_main(void)
 
     ESP_LOGI(TAG, "System start");
 
+    if (!build_runtime_topics())
+    {
+        return;
+    }
+
     load_mode_config_from_nvs();
 
     s_rx_queue = xQueueCreate(16, sizeof(rx_event_t));
@@ -1051,8 +1074,9 @@ void app_main(void)
         s_cfg.mqtt_user,
         s_cfg.mqtt_pass,
         s_cfg.mqtt_client_id);
-        thingsboard_client_set_message_callback(tbmq_message_callback);
-thingsboard_client_subscribe(TBMQ_CMD_TOPIC, 1);
+    thingsboard_client_configure_telemetry_topic();
+    thingsboard_client_set_message_callback(tbmq_message_callback);
+    thingsboard_client_subscribe(s_tbmq_cmd_topic, 1);
 
     xTaskCreatePinnedToCore(encoder_maint_task, "encoder_maint_task", 3072, NULL, 8, NULL, CORE_ENCODER);
     xTaskCreatePinnedToCore(rx_task, "rx_task", 4096, NULL, 4, NULL, CORE_NET);
