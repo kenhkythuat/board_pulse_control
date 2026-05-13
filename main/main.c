@@ -13,6 +13,7 @@
 #include "esp_err.h"
 #include "esp_timer.h"
 #include "esp_now.h"
+#include "esp_system.h"
 #include "esp_wifi.h"
 
 #include "driver/gpio.h"
@@ -53,8 +54,8 @@ static gateway_config_t s_cfg = {
     .number_device = 1,
     .mqtt_uri = "mqtt://161.248.146.170:1883",
     .mqtt_user = "thuanphat",
-    .mqtt_pass = "",
-    .mqtt_client_id = "apm_000001",
+    .mqtt_pass = "123456789",
+    .mqtt_client_id = "node_pulse_004",
 };
 
 // Encoder input
@@ -67,6 +68,7 @@ static gateway_config_t s_cfg = {
 
 // LED
 #define LED_GPIO GPIO_NUM_2
+#define CONFIG_BUTTON_GPIO GPIO_NUM_0
 
 // Scale / volume
 #define ML_PER_PULSE_NUM 25
@@ -103,6 +105,7 @@ static volatile TickType_t g_mode_enter_tick = 0;
 #define TIMEOUT_MS 5000
 #define PULSE_BUSY_GAP_MS 10
 #define KEEP_ALIVE_PERIOD_MS 60000
+#define CONFIG_BUTTON_HOLD_MS 5000
 
 // ESPNOW
 
@@ -170,6 +173,7 @@ typedef struct
 static void publish_pulse_session_telemetry(const pulse_session_snapshot_t *snapshot);
 static void publish_keep_alive_telemetry(void);
 static bool build_runtime_topics(void);
+static void config_button_task(void *arg);
 
 static volatile TickType_t g_last_pulse_tick = 0;
 static volatile bool g_request_reset_session = false;
@@ -268,6 +272,17 @@ static void led_init(void)
         .intr_type = GPIO_INTR_DISABLE};
     ESP_ERROR_CHECK(gpio_config(&io_conf));
     gpio_set_level(LED_GPIO, 0);
+}
+
+static void config_button_init(void)
+{
+    gpio_config_t io_conf = {
+        .pin_bit_mask = 1ULL << CONFIG_BUTTON_GPIO,
+        .mode = GPIO_MODE_INPUT,
+        .pull_up_en = GPIO_PULLUP_ENABLE,
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
+        .intr_type = GPIO_INTR_DISABLE};
+    ESP_ERROR_CHECK(gpio_config(&io_conf));
 }
 
 static void blink_led_once(uint32_t on_ms)
@@ -1028,6 +1043,26 @@ static void tbmq_message_callback(const char *topic, const char *data, int data_
     process_command_message(topic, data, data_len);
 }
 
+static void config_button_task(void *arg)
+{
+    while (1)
+    {
+        if (wifi_manager_check_hold_low_ms(CONFIG_BUTTON_GPIO, CONFIG_BUTTON_HOLD_MS))
+        {
+            ESP_LOGW(TAG, "IO0 held low for %d ms, switching to WiFi config portal", CONFIG_BUTTON_HOLD_MS);
+            blink_led_once(200);
+            if (wifi_manager_request_config_portal_on_next_boot())
+            {
+                vTaskDelay(pdMS_TO_TICKS(200));
+                esp_restart();
+            }
+            ESP_LOGE(TAG, "Failed to set config portal boot flag");
+        }
+
+        vTaskDelay(pdMS_TO_TICKS(100));
+    }
+}
+
 // =====================================================
 // ======================== MAIN ========================
 // =====================================================
@@ -1049,6 +1084,7 @@ void app_main(void)
         return;
     }
 
+    wifi_manager_init();
     load_mode_config_from_nvs();
 
     s_rx_queue = xQueueCreate(16, sizeof(rx_event_t));
@@ -1060,11 +1096,30 @@ void app_main(void)
 
     gpio_init_all();
     led_init();
+    config_button_init();
+
+    wifi_manager_boot_info_t wifi_boot = {0};
+    wifi_manager_prepare_boot_info(WIFI_SSID, WIFI_PASSWORD, &wifi_boot);
+
+    if (wifi_manager_check_hold_low_ms(CONFIG_BUTTON_GPIO, CONFIG_BUTTON_HOLD_MS))
+    {
+        ESP_LOGW(TAG, "Boot button held low, forcing WiFi config portal");
+        ESP_ERROR_CHECK(wifi_manager_request_config_portal_on_next_boot() ? ESP_OK : ESP_FAIL);
+        esp_restart();
+    }
 
     ESP_ERROR_CHECK(gpio_isr_handler_add(ENC_A, encoder_isr, NULL));
     ESP_ERROR_CHECK(gpio_isr_handler_add(ENC_B, encoder_isr, NULL));
 
-    wifi_manager_init_sta(WIFI_SSID, WIFI_PASSWORD);
+    if (wifi_boot.portal_mode)
+    {
+        ESP_LOGW(TAG, "Starting WiFi config portal");
+        wifi_manager_start_config_portal();
+        xTaskCreatePinnedToCore(config_button_task, "config_button_task", 3072, NULL, 2, NULL, CORE_NET);
+        return;
+    }
+
+    wifi_manager_start_sta(wifi_boot.ssid, wifi_boot.password);
     wifi_manager_wait_connected();
 
     espnow_init_slave();
@@ -1081,6 +1136,7 @@ void app_main(void)
     xTaskCreatePinnedToCore(encoder_maint_task, "encoder_maint_task", 3072, NULL, 8, NULL, CORE_ENCODER);
     xTaskCreatePinnedToCore(rx_task, "rx_task", 4096, NULL, 4, NULL, CORE_NET);
     xTaskCreatePinnedToCore(keep_alive_task, "keep_alive_task", 3072, NULL, 3, NULL, CORE_NET);
+    xTaskCreatePinnedToCore(config_button_task, "config_button_task", 3072, NULL, 2, NULL, CORE_NET);
 }
 
 

@@ -4,7 +4,7 @@
 #include <stdio.h>
 
 #define BOARD_DEVICE_ID "gw_pulse_001"
-#define BOARD_NODE_ID 3
+#define BOARD_NODE_ID 4
 
 #define BOARD_TOPIC_MAX_LEN 96
 
