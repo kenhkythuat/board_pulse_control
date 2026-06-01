@@ -18,6 +18,7 @@
 
 #include "driver/gpio.h"
 #include "soc/gpio_struct.h"
+#include "esp_rom_sys.h"
 
 #include "wifi_manager.h"
 #include "thingsboard_client.h"
@@ -55,7 +56,7 @@ static gateway_config_t s_cfg = {
     .mqtt_uri = "mqtt://161.248.146.170:1883",
     .mqtt_user = "thuanphat",
     .mqtt_pass = "123456789",
-    .mqtt_client_id = "node_pulse_004",
+    .mqtt_client_id = "node_pulse_002",
 };
 
 // Encoder input
@@ -76,16 +77,17 @@ static gateway_config_t s_cfg = {
 #define SCALE_FACTOR_DEFAULT 100
 #define SCALE_BASE_DEFAULT 100
 #define MODE_COUNT 3
-#define MODE_INDEX_MIN 1
+#define MODE_INDEX_MIN 1 
 #define MODE_INDEX_MAX MODE_COUNT
-#define MODE_1_MULTIPLIER_DEFAULT 100
-#define MODE_2_MULTIPLIER_DEFAULT 90
-#define MODE_3_MULTIPLIER_DEFAULT 95
+#define MODE_1_MULTIPLIER_DEFAULT 0
+#define MODE_2_MULTIPLIER_DEFAULT 50
+#define MODE_3_MULTIPLIER_DEFAULT 80
 #define CURRENT_MODE_DEFAULT 1
 #define MODE_1_TIMER_SEC_DEFAULT 0
 #define MODE_2_TIMER_SEC_DEFAULT 0
 #define MODE_3_TIMER_SEC_DEFAULT 0
 #define NVS_NAMESPACE "pulse_cfg"
+#define NVS_CONFIG_VERSION 6
 
 static volatile int g_scale_factor = SCALE_FACTOR_DEFAULT;
 static volatile int g_scale_base = SCALE_BASE_DEFAULT;
@@ -106,6 +108,8 @@ static volatile TickType_t g_mode_enter_tick = 0;
 #define PULSE_BUSY_GAP_MS 10
 #define KEEP_ALIVE_PERIOD_MS 60000
 #define CONFIG_BUTTON_HOLD_MS 5000
+#define PULSE_DEBUG_LOG_PERIOD_MS 1000
+#define OUT_STEP_GAP_US 500
 
 // ESPNOW
 
@@ -174,9 +178,14 @@ static void publish_pulse_session_telemetry(const pulse_session_snapshot_t *snap
 static void publish_keep_alive_telemetry(void);
 static bool build_runtime_topics(void);
 static void config_button_task(void *arg);
+static void output_drain_task(void *arg);
 
 static volatile TickType_t g_last_pulse_tick = 0;
+static volatile TickType_t g_last_debug_log_tick = 0;
 static volatile bool g_request_reset_session = false;
+static portMUX_TYPE g_output_mux = portMUX_INITIALIZER_UNLOCKED;
+static volatile int g_pending_out_steps = 0;
+static TaskHandle_t s_output_drain_task_handle = NULL;
 
 // quadrature state
 static volatile uint8_t quad_state = 0;
@@ -242,6 +251,28 @@ static inline void IRAM_ATTR quad_step_fast(int dir)
         quad_table[quad_state][1]);
 }
 
+static inline void IRAM_ATTR queue_output_steps_from_isr(int dir, int steps)
+{
+    if (steps <= 0)
+    {
+        return;
+    }
+
+    portENTER_CRITICAL_ISR(&g_output_mux);
+    g_pending_out_steps += dir * steps;
+    portEXIT_CRITICAL_ISR(&g_output_mux);
+
+    if (s_output_drain_task_handle != NULL)
+    {
+        BaseType_t hp_task_woken = pdFALSE;
+        vTaskNotifyGiveFromISR(s_output_drain_task_handle, &hp_task_woken);
+        if (hp_task_woken)
+        {
+            portYIELD_FROM_ISR();
+        }
+    }
+}
+
 // =====================================================
 // ===================== HELPERS ========================
 // =====================================================
@@ -302,15 +333,20 @@ static void pulse_reset_all(void)
     g_pulse.out_count = 0;
     g_pulse.total_ml = 0;
     g_pulse.acc = 0;
+
+    portENTER_CRITICAL(&g_output_mux);
+    g_pending_out_steps = 0;
     quad_state = 0;
 
     gpio_set_level_fast_out22_23(
         quad_table[quad_state][0],
         quad_table[quad_state][1]);
+    portEXIT_CRITICAL(&g_output_mux);
 
     last_A = gpio_get_level_fast(ENC_A);
     last_B = gpio_get_level_fast(ENC_B);
     g_last_pulse_tick = xTaskGetTickCount();
+    g_last_debug_log_tick = g_last_pulse_tick;
 
     gpio_intr_enable(ENC_A);
     gpio_intr_enable(ENC_B);
@@ -331,7 +367,7 @@ static bool is_valid_mode_index(int mode)
 
 static bool is_valid_multiplier_percent(int multiplier)
 {
-    return multiplier > 0 && multiplier <= 100000;
+    return multiplier >= 0 && multiplier <= 100;
 }
 
 static bool is_valid_mode_timer_sec(int timer_sec)
@@ -350,6 +386,9 @@ static esp_err_t save_mode_multiplier_to_nvs(int mode, int multiplier)
     esp_err_t err = nvs_open(NVS_NAMESPACE, NVS_READWRITE, &handle);
     if (err != ESP_OK)
     {
+        ESP_LOGE(TAG, "NVS open failed while saving mode %d multiplier: %s",
+                 mode,
+                 esp_err_to_name(err));
         return err;
     }
 
@@ -359,6 +398,13 @@ static esp_err_t save_mode_multiplier_to_nvs(int mode, int multiplier)
     if (err == ESP_OK)
     {
         err = nvs_commit(handle);
+    }
+    if (err != ESP_OK)
+    {
+        ESP_LOGE(TAG, "NVS save failed key=%s value=%d: %s",
+                 key,
+                 multiplier,
+                 esp_err_to_name(err));
     }
     nvs_close(handle);
     return err;
@@ -375,6 +421,8 @@ static esp_err_t save_current_mode_to_nvs(int mode)
     esp_err_t err = nvs_open(NVS_NAMESPACE, NVS_READWRITE, &handle);
     if (err != ESP_OK)
     {
+        ESP_LOGE(TAG, "NVS open failed while saving current mode: %s",
+                 esp_err_to_name(err));
         return err;
     }
 
@@ -382,6 +430,12 @@ static esp_err_t save_current_mode_to_nvs(int mode)
     if (err == ESP_OK)
     {
         err = nvs_commit(handle);
+    }
+    if (err != ESP_OK)
+    {
+        ESP_LOGE(TAG, "NVS save failed key=current_mode value=%d: %s",
+                 mode,
+                 esp_err_to_name(err));
     }
     nvs_close(handle);
     return err;
@@ -398,6 +452,9 @@ static esp_err_t save_mode_timer_to_nvs(int mode, int timer_sec)
     esp_err_t err = nvs_open(NVS_NAMESPACE, NVS_READWRITE, &handle);
     if (err != ESP_OK)
     {
+        ESP_LOGE(TAG, "NVS open failed while saving mode %d timer: %s",
+                 mode,
+                 esp_err_to_name(err));
         return err;
     }
 
@@ -408,6 +465,13 @@ static esp_err_t save_mode_timer_to_nvs(int mode, int timer_sec)
     {
         err = nvs_commit(handle);
     }
+    if (err != ESP_OK)
+    {
+        ESP_LOGE(TAG, "NVS save failed key=%s value=%d: %s",
+                 key,
+                 timer_sec,
+                 esp_err_to_name(err));
+    }
     nvs_close(handle);
     return err;
 }
@@ -415,7 +479,7 @@ static esp_err_t save_mode_timer_to_nvs(int mode, int timer_sec)
 static void apply_mode_scale(int mode)
 {
     int multiplier = g_mode_multipliers[mode - 1];
-    pulse_scale_set(multiplier, 100);
+    pulse_scale_set(100 + multiplier, 100);
 }
 
 static void load_mode_config_from_nvs(void)
@@ -427,6 +491,23 @@ static void load_mode_config_from_nvs(void)
         ESP_LOGW(TAG, "NVS open failed, using defaults: %s", esp_err_to_name(err));
         apply_mode_scale(g_current_mode);
         return;
+    }
+
+    int32_t cfg_version = 0;
+    err = nvs_get_i32(handle, "cfg_version", &cfg_version);
+    if (err != ESP_OK || cfg_version != NVS_CONFIG_VERSION)
+    {
+        ESP_LOGW(TAG, "Migrating pulse multiplier config to version %d", NVS_CONFIG_VERSION);
+
+        for (int mode = MODE_INDEX_MIN; mode <= MODE_INDEX_MAX; mode++)
+        {
+            char key[16];
+            snprintf(key, sizeof(key), "mode_%d_mul", mode);
+            ESP_ERROR_CHECK_WITHOUT_ABORT(nvs_set_i32(handle, key, g_mode_multipliers[mode - 1]));
+        }
+
+        ESP_ERROR_CHECK_WITHOUT_ABORT(nvs_set_i32(handle, "cfg_version", NVS_CONFIG_VERSION));
+        ESP_ERROR_CHECK_WITHOUT_ABORT(nvs_commit(handle));
     }
 
     for (int mode = MODE_INDEX_MIN; mode <= MODE_INDEX_MAX; mode++)
@@ -574,9 +655,8 @@ static void IRAM_ATTR encoder_isr(void *arg)
 
     // cập nhật input
     g_pulse.in_count += dir;
-    g_pulse.total_ml = pulse_count_to_ml(g_pulse.in_count);
 
-    // scale và PHÁT NGAY quadrature output
+    // scale và đưa bước output vào queue phát có nhịp ổn định
     int scale_factor;
     int scale_base;
     portENTER_CRITICAL_ISR(&g_pulse_mux);
@@ -586,17 +666,25 @@ static void IRAM_ATTR encoder_isr(void *arg)
 
     g_pulse.acc += dir * scale_factor;
 
-    if (g_pulse.acc >= scale_base)
+    int out_steps = 0;
+    while (g_pulse.acc >= scale_base)
     {
-        quad_step_fast(1);
         g_pulse.acc -= scale_base;
-        g_pulse.out_count++;
+        out_steps++;
     }
-    else if (g_pulse.acc <= -scale_base)
+
+    while (g_pulse.acc <= -scale_base)
     {
-        quad_step_fast(-1);
         g_pulse.acc += scale_base;
-        g_pulse.out_count--;
+        out_steps--;
+    }
+
+    if (out_steps != 0)
+    {
+        int out_dir = (out_steps > 0) ? 1 : -1;
+        int steps_abs = (out_steps > 0) ? out_steps : -out_steps;
+
+        queue_output_steps_from_isr(out_dir, steps_abs);
     }
 }
 
@@ -714,9 +802,10 @@ static void handle_mode_command(uint8_t value)
             break;
         }
 
-        ESP_LOGI(TAG, "ESPNOW CMD => MODE %u | scale=%d/100",
+        ESP_LOGI(TAG, "ESPNOW CMD => MODE %u | increase=%d%% scale=%d/100",
                  value,
-                 g_mode_multipliers[value - 1]);
+                 g_mode_multipliers[value - 1],
+                 100 + g_mode_multipliers[value - 1]);
         blink_led_once(80);
         break;
 
@@ -736,9 +825,49 @@ static void handle_mode_command(uint8_t value)
 // =================== CORE 1 TASKS =====================
 // =====================================================
 
+static void output_drain_task(void *arg)
+{
+    while (1)
+    {
+        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+
+        while (1)
+        {
+            int out_dir = 0;
+
+            portENTER_CRITICAL(&g_output_mux);
+            if (g_pending_out_steps > 0)
+            {
+                g_pending_out_steps--;
+                out_dir = 1;
+            }
+            else if (g_pending_out_steps < 0)
+            {
+                g_pending_out_steps++;
+                out_dir = -1;
+            }
+            portEXIT_CRITICAL(&g_output_mux);
+
+            if (out_dir == 0)
+            {
+                break;
+            }
+
+            esp_rom_delay_us(OUT_STEP_GAP_US);
+
+            portENTER_CRITICAL(&g_output_mux);
+            quad_step_fast(out_dir);
+            g_pulse.out_count += out_dir;
+            g_pulse.total_ml = pulse_count_to_ml(g_pulse.out_count);
+            portEXIT_CRITICAL(&g_output_mux);
+        }
+    }
+}
+
 static void encoder_maint_task(void *arg)
 {
     g_last_pulse_tick = xTaskGetTickCount();
+    g_last_debug_log_tick = g_last_pulse_tick;
 
     while (1)
     {
@@ -750,13 +879,19 @@ static void encoder_maint_task(void *arg)
 
         if ((xTaskGetTickCount() - g_last_pulse_tick) > pdMS_TO_TICKS(TIMEOUT_MS))
         {
+            if (g_pending_out_steps != 0)
+            {
+                vTaskDelay(pdMS_TO_TICKS(1));
+                continue;
+            }
+
             if (g_pulse.in_count != 0 || g_pulse.out_count != 0 ||
                 g_pulse.total_ml != 0 || g_pulse.acc != 0)
             {
                 pulse_session_snapshot_t snapshot = {
                     .in_count = g_pulse.in_count,
                     .out_count = g_pulse.out_count,
-                    .total_ml = g_pulse.total_ml};
+                    .total_ml = pulse_count_to_ml(g_pulse.out_count)};
 
                 ESP_LOGI(TAG, "Pulse session done | mode=%d in=%d out=%d ml=%d scale=%d/%d",
                          g_current_mode,
@@ -772,6 +907,22 @@ static void encoder_maint_task(void *arg)
             else
             {
                 g_last_pulse_tick = xTaskGetTickCount();
+            }
+        }
+        else if (g_pulse.in_count != 0 || g_pulse.out_count != 0)
+        {
+            TickType_t now = xTaskGetTickCount();
+            if ((now - g_last_debug_log_tick) > pdMS_TO_TICKS(PULSE_DEBUG_LOG_PERIOD_MS))
+            {
+                ESP_LOGI(TAG, "Pulse live | mode=%d in=%d out=%d pending=%d acc=%d scale=%d/%d",
+                         g_current_mode,
+                         g_pulse.in_count,
+                         g_pulse.out_count,
+                         g_pending_out_steps,
+                         g_pulse.acc,
+                         g_scale_factor,
+                         g_scale_base);
+                g_last_debug_log_tick = now;
             }
         }
 
@@ -852,6 +1003,13 @@ static void publish_ack_error(const char *ack_to, const char *desc)
              get_ts_sec(), ack_to, desc);
 
     thingsboard_client_publish(s_tbmq_ack_topic, payload, 1, 0);
+}
+
+static void publish_ack_esp_error(const char *ack_to, const char *prefix, esp_err_t err)
+{
+    char desc[96];
+    snprintf(desc, sizeof(desc), "%s: %s", prefix, esp_err_to_name(err));
+    publish_ack_error(ack_to, desc);
 }
 
 static void publish_pulse_session_telemetry(const pulse_session_snapshot_t *snapshot)
@@ -942,11 +1100,11 @@ static void handle_set_mode_pulse_multiplier_cmd(int mode, const char *ack_to, c
     }
     esp_err_t err = set_mode_multiplier_percent(mode, new_multiplier);
     if (err != ESP_OK) {
-        publish_ack_error(ack_to, "save mode config failed");
+        publish_ack_esp_error(ack_to, "save mode config failed", err);
         return;
     }
     ESP_LOGI(TAG,
-             "Updated mode %d multiplier = %d%% | current_mode=%d scale=%d/%d",
+             "Updated mode %d increase = %d%% | current_mode=%d scale=%d/%d",
              mode,
              g_mode_multipliers[mode - 1],
              g_current_mode,
@@ -962,21 +1120,27 @@ static void handle_set_mode_timer_cmd(int mode, const char *ack_to, cJSON *param
         return;
     }
 
-    cJSON *multiplier = cJSON_GetObjectItem(param, "multiplier");
-    if (!cJSON_IsNumber(multiplier)) {
-        publish_ack_error(ack_to, "invalid multiplier");
+    cJSON *timer = cJSON_GetObjectItem(param, "timer_sec");
+    if (timer == NULL) {
+        timer = cJSON_GetObjectItem(param, "timer");
+    }
+    if (timer == NULL) {
+        timer = cJSON_GetObjectItem(param, "multiplier");
+    }
+    if (!cJSON_IsNumber(timer)) {
+        publish_ack_error(ack_to, "invalid timer_sec");
         return;
     }
 
-    int new_time_sec = multiplier->valueint;
+    int new_time_sec = timer->valueint;
     if (!is_valid_mode_timer_sec(new_time_sec)) {
-        publish_ack_error(ack_to, "invalid multiplier");
+        publish_ack_error(ack_to, "invalid timer_sec");
         return;
     }
 
     esp_err_t err = set_mode_timer_sec(mode, new_time_sec);
     if (err != ESP_OK) {
-        publish_ack_error(ack_to, "save mode timer failed");
+        publish_ack_esp_error(ack_to, "save mode timer failed", err);
         return;
     }
 
@@ -1097,6 +1261,7 @@ void app_main(void)
     gpio_init_all();
     led_init();
     config_button_init();
+    xTaskCreatePinnedToCore(output_drain_task, "output_drain_task", 2048, NULL, 10, &s_output_drain_task_handle, CORE_ENCODER);
 
     wifi_manager_boot_info_t wifi_boot = {0};
     wifi_manager_prepare_boot_info(WIFI_SSID, WIFI_PASSWORD, &wifi_boot);
