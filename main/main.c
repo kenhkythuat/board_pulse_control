@@ -36,8 +36,8 @@ static char s_tbmq_ack_topic[BOARD_TOPIC_MAX_LEN] = {0};
 // =====================================================
 
 // WiFi
-#define WIFI_SSID "Technical IOT"
-#define WIFI_PASSWORD "123456789"
+#define WIFI_SSID "CX Phu Thinh"
+#define WIFI_PASSWORD "12345679"
 
 // TBMQ
 typedef struct
@@ -56,12 +56,14 @@ static gateway_config_t s_cfg = {
     .mqtt_uri = "mqtt://161.248.146.170:1883",
     .mqtt_user = "thuanphat",
     .mqtt_pass = "123456789",
-    .mqtt_client_id = "node_pulse_002",
+    .mqtt_client_id = "node_pulse_004",
 };
 
 // Encoder input
 #define ENC_A GPIO_NUM_32
 #define ENC_B GPIO_NUM_33
+#define ENC_PULL_UP GPIO_PULLUP_ENABLE
+#define ENC_PULL_DOWN GPIO_PULLDOWN_DISABLE
 
 // Quadrature output
 #define OUT_A GPIO_NUM_22
@@ -86,6 +88,7 @@ static gateway_config_t s_cfg = {
 #define MODE_1_TIMER_SEC_DEFAULT 0
 #define MODE_2_TIMER_SEC_DEFAULT 0
 #define MODE_3_TIMER_SEC_DEFAULT 0
+#define MODE_3_AUTO_SWITCH_DEFAULT 1
 #define NVS_NAMESPACE "pulse_cfg"
 #define NVS_CONFIG_VERSION 6
 
@@ -102,6 +105,7 @@ static int g_mode_timers_sec[MODE_COUNT] = {
     MODE_3_TIMER_SEC_DEFAULT};
 static volatile int g_current_mode = CURRENT_MODE_DEFAULT;
 static volatile TickType_t g_mode_enter_tick = 0;
+static int g_mode3_auto_switch_enabled = MODE_3_AUTO_SWITCH_DEFAULT;
 
 // Timing
 #define TIMEOUT_MS 5000
@@ -200,6 +204,15 @@ static const uint8_t quad_table[4][2] = {
 // encoder last states
 static volatile int last_A = 0;
 static volatile int last_B = 0;
+static volatile uint8_t last_enc_state = 0;
+
+// Preserve the original input direction convention:
+// 00 -> 01 -> 11 -> 10 -> 00 is positive.
+static const int8_t enc_transition_table[4][4] = {
+    {0, 1, -1, 0},
+    {-1, 0, 0, 1},
+    {1, 0, 0, -1},
+    {0, -1, 1, 0}};
 
 // =====================================================
 // ===================== FAST GPIO ======================
@@ -345,6 +358,7 @@ static void pulse_reset_all(void)
 
     last_A = gpio_get_level_fast(ENC_A);
     last_B = gpio_get_level_fast(ENC_B);
+    last_enc_state = (last_A << 1) | last_B;
     g_last_pulse_tick = xTaskGetTickCount();
     g_last_debug_log_tick = g_last_pulse_tick;
 
@@ -373,6 +387,11 @@ static bool is_valid_multiplier_percent(int multiplier)
 static bool is_valid_mode_timer_sec(int timer_sec)
 {
     return timer_sec >= 0 && timer_sec <= 86400;
+}
+
+static bool is_valid_switch_mode(int switch_mode)
+{
+    return switch_mode == 0 || switch_mode == 1;
 }
 
 static esp_err_t save_mode_multiplier_to_nvs(int mode, int multiplier)
@@ -476,6 +495,37 @@ static esp_err_t save_mode_timer_to_nvs(int mode, int timer_sec)
     return err;
 }
 
+static esp_err_t save_mode3_auto_switch_to_nvs(int enabled)
+{
+    if (!is_valid_switch_mode(enabled))
+    {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    nvs_handle_t handle;
+    esp_err_t err = nvs_open(NVS_NAMESPACE, NVS_READWRITE, &handle);
+    if (err != ESP_OK)
+    {
+        ESP_LOGE(TAG, "NVS open failed while saving mode 3 auto switch: %s",
+                 esp_err_to_name(err));
+        return err;
+    }
+
+    err = nvs_set_i32(handle, "m3_auto_switch", enabled);
+    if (err == ESP_OK)
+    {
+        err = nvs_commit(handle);
+    }
+    if (err != ESP_OK)
+    {
+        ESP_LOGE(TAG, "NVS save failed key=m3_auto_switch value=%d: %s",
+                 enabled,
+                 esp_err_to_name(err));
+    }
+    nvs_close(handle);
+    return err;
+}
+
 static void apply_mode_scale(int mode)
 {
     int multiplier = g_mode_multipliers[mode - 1];
@@ -537,18 +587,26 @@ static void load_mode_config_from_nvs(void)
         g_current_mode = (int)current_mode;
     }
 
+    int32_t mode3_auto_switch = g_mode3_auto_switch_enabled;
+    err = nvs_get_i32(handle, "m3_auto_switch", &mode3_auto_switch);
+    if (err == ESP_OK && is_valid_switch_mode((int)mode3_auto_switch))
+    {
+        g_mode3_auto_switch_enabled = (int)mode3_auto_switch;
+    }
+
     nvs_close(handle);
     apply_mode_scale(g_current_mode);
     g_mode_enter_tick = xTaskGetTickCount();
 
-    ESP_LOGI(TAG, "Loaded mode config | current=%d m1=%d m2=%d m3=%d t1=%d t2=%d t3=%d",
+    ESP_LOGI(TAG, "Loaded mode config | current=%d m1=%d m2=%d m3=%d t1=%d t2=%d t3=%d m3_auto_switch=%d",
              g_current_mode,
              g_mode_multipliers[0],
              g_mode_multipliers[1],
              g_mode_multipliers[2],
              g_mode_timers_sec[0],
              g_mode_timers_sec[1],
-             g_mode_timers_sec[2]);
+             g_mode_timers_sec[2],
+             g_mode3_auto_switch_enabled);
 }
 
 static esp_err_t set_current_mode(int mode)
@@ -592,6 +650,17 @@ static esp_err_t set_mode_timer_sec(int mode, int timer_sec)
     return save_mode_timer_to_nvs(mode, timer_sec);
 }
 
+static esp_err_t set_mode3_auto_switch_enabled(int enabled)
+{
+    if (!is_valid_switch_mode(enabled))
+    {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    g_mode3_auto_switch_enabled = enabled;
+    return save_mode3_auto_switch_to_nvs(enabled);
+}
+
 // =====================================================
 // ===================== GPIO INIT ======================
 // =====================================================
@@ -601,8 +670,8 @@ static void gpio_init_all(void)
     gpio_config_t in = {
         .pin_bit_mask = (1ULL << ENC_A) | (1ULL << ENC_B),
         .mode = GPIO_MODE_INPUT,
-        .pull_up_en = GPIO_PULLUP_DISABLE,
-        .pull_down_en = GPIO_PULLDOWN_DISABLE,
+        .pull_up_en = ENC_PULL_UP,
+        .pull_down_en = ENC_PULL_DOWN,
         .intr_type = GPIO_INTR_ANYEDGE};
     ESP_ERROR_CHECK(gpio_config(&in));
 
@@ -616,6 +685,7 @@ static void gpio_init_all(void)
 
     last_A = gpio_get_level_fast(ENC_A);
     last_B = gpio_get_level_fast(ENC_B);
+    last_enc_state = (last_A << 1) | last_B;
 
     gpio_set_level_fast_out22_23(
         quad_table[quad_state][0],
@@ -632,19 +702,12 @@ static void IRAM_ATTR encoder_isr(void *arg)
 {
     int A = gpio_get_level_fast(ENC_A);
     int B = gpio_get_level_fast(ENC_B);
+    uint8_t enc_state = (A << 1) | B;
 
-    int dir = 0;
-
-    if (A != last_A)
-    {
-        dir = (A == B) ? 1 : -1;
-        last_A = A;
-    }
-    else if (B != last_B)
-    {
-        dir = (A != B) ? 1 : -1;
-        last_B = B;
-    }
+    int dir = enc_transition_table[last_enc_state][enc_state];
+    last_enc_state = enc_state;
+    last_A = A;
+    last_B = B;
 
     if (dir == 0)
     {
@@ -914,19 +977,24 @@ static void encoder_maint_task(void *arg)
             TickType_t now = xTaskGetTickCount();
             if ((now - g_last_debug_log_tick) > pdMS_TO_TICKS(PULSE_DEBUG_LOG_PERIOD_MS))
             {
-                ESP_LOGI(TAG, "Pulse live | mode=%d in=%d out=%d pending=%d acc=%d scale=%d/%d",
+                int enc_a = gpio_get_level_fast(ENC_A);
+                int enc_b = gpio_get_level_fast(ENC_B);
+
+                ESP_LOGI(TAG, "Pulse live | mode=%d in=%d out=%d pending=%d acc=%d scale=%d/%d enc=%d%d",
                          g_current_mode,
                          g_pulse.in_count,
                          g_pulse.out_count,
                          g_pending_out_steps,
                          g_pulse.acc,
                          g_scale_factor,
-                         g_scale_base);
+                         g_scale_base,
+                         enc_a,
+                         enc_b);
                 g_last_debug_log_tick = now;
             }
         }
 
-        if (g_current_mode == 3 && g_mode_timers_sec[2] > 0)
+        if (g_current_mode == 3 && g_mode_timers_sec[2] > 0 && g_mode3_auto_switch_enabled)
         {
             TickType_t elapsed = xTaskGetTickCount() - g_mode_enter_tick;
             if (elapsed >= pdMS_TO_TICKS(g_mode_timers_sec[2] * 1000))
@@ -1031,7 +1099,7 @@ static void publish_pulse_session_telemetry(const pulse_session_snapshot_t *snap
 
     // Omitting ts lets the server assign the authoritative timestamp.
     snprintf(payload, sizeof(payload),
-             "{\"data\":{\"pulse_raw\":%d,\"pulse_multiplier\":%d,\"pulse_total\":%d,\"out_count\":%d,\"current_mode\":%d,\"mode_1_multiplier\":%d,\"mode_2_multiplier\":%d,\"mode_3_multiplier\":%d,\"device_status\":\"%s\"}}",
+             "{\"data\":{\"pulse_raw\":%d,\"pulse_multiplier\":%d,\"pulse_total\":%d,\"out_count\":%d,\"current_mode\":%d,\"mode_1_multiplier\":%d,\"mode_2_multiplier\":%d,\"mode_3_multiplier\":%d,\"mode_3_auto_switch\":%d,\"device_status\":\"%s\"}}",
              snapshot->in_count,
              pulse_multiplier,
              snapshot->total_ml,
@@ -1040,6 +1108,7 @@ static void publish_pulse_session_telemetry(const pulse_session_snapshot_t *snap
              g_mode_multipliers[0],
              g_mode_multipliers[1],
              g_mode_multipliers[2],
+             g_mode3_auto_switch_enabled,
              device_status);
 
     thingsboard_client_send_telemetry(payload);
@@ -1076,12 +1145,79 @@ static void publish_keep_alive_telemetry(void)
 
     // Omitting ts lets the server assign the authoritative timestamp.
     snprintf(payload, sizeof(payload),
-             "{\"data\":{\"keep_alive\":1,\"pulse_multiplier\":%d,\"current_mode\":%d,\"device_status\":\"ok\"}}",
+             "{\"data\":{\"keep_alive\":1,\"pulse_multiplier\":%d,\"current_mode\":%d,\"mode_3_auto_switch\":%d,\"device_status\":\"ok\"}}",
              pulse_multiplier,
-             g_current_mode);
+             g_current_mode,
+             g_mode3_auto_switch_enabled);
 
     thingsboard_client_send_telemetry(payload);
 }
+
+static void handle_set_mode_device_cmd(const char *ack_to, cJSON *param)
+{
+    if (param == NULL) {
+        publish_ack_error(ack_to, "missing param");
+        return;
+    }
+
+    cJSON *mode = cJSON_GetObjectItem(param, "mode");
+    if (!cJSON_IsNumber(mode)) {
+        publish_ack_error(ack_to, "invalid mode");
+        return;
+    }
+
+    int new_mode = mode->valueint;
+    if (!is_valid_mode_index(new_mode)) {
+        publish_ack_error(ack_to, "invalid mode");
+        return;
+    }
+
+    esp_err_t err = set_current_mode(new_mode);
+    if (err != ESP_OK) {
+        publish_ack_esp_error(ack_to, "save current mode failed", err);
+        return;
+    }
+
+    ESP_LOGI(TAG, "MQTT CMD => MODE %d | increase=%d%% scale=%d/100",
+             new_mode,
+             g_mode_multipliers[new_mode - 1],
+             100 + g_mode_multipliers[new_mode - 1]);
+    blink_led_once(80);
+    publish_ack_ok(ack_to);
+}
+
+static void handle_set_switch_mode_cmd(const char *ack_to, cJSON *param)
+{
+    if (param == NULL) {
+        publish_ack_error(ack_to, "missing param");
+        return;
+    }
+
+    cJSON *switch_mode = cJSON_GetObjectItem(param, "switch mode");
+    if (switch_mode == NULL) {
+        switch_mode = cJSON_GetObjectItem(param, "switch_mode");
+    }
+    if (!cJSON_IsNumber(switch_mode)) {
+        publish_ack_error(ack_to, "invalid switch mode");
+        return;
+    }
+
+    int enabled = switch_mode->valueint;
+    if (!is_valid_switch_mode(enabled)) {
+        publish_ack_error(ack_to, "invalid switch mode");
+        return;
+    }
+
+    esp_err_t err = set_mode3_auto_switch_enabled(enabled);
+    if (err != ESP_OK) {
+        publish_ack_esp_error(ack_to, "save switch mode failed", err);
+        return;
+    }
+
+    ESP_LOGI(TAG, "MQTT CMD => MODE 3 AUTO SWITCH %s", enabled ? "ON" : "OFF");
+    publish_ack_ok(ack_to);
+}
+
 static void handle_set_mode_pulse_multiplier_cmd(int mode, const char *ack_to, cJSON *param)
 {
     if (param == NULL) {
@@ -1184,7 +1320,12 @@ static void process_command_message(const char *topic, const char *data, int dat
         return;
     }
 
-    if (strcmp(cmd->valuestring, "mode_1_set_pulse_multiplier") == 0) {
+    if (strcmp(cmd->valuestring, "set_mode_device") == 0) {
+        handle_set_mode_device_cmd("set_mode_device", param);
+    } else if (strcmp(cmd->valuestring, "set_switch mode") == 0 ||
+               strcmp(cmd->valuestring, "set_switch_mode") == 0) {
+        handle_set_switch_mode_cmd("set_switch mode", param);
+    } else if (strcmp(cmd->valuestring, "mode_1_set_pulse_multiplier") == 0) {
         handle_set_mode_pulse_multiplier_cmd(1, "mode_1_set_pulse_multiplier", param);
     } else if (strcmp(cmd->valuestring, "mode_2_set_pulse_multiplier") == 0) {
         handle_set_mode_pulse_multiplier_cmd(2, "mode_2_set_pulse_multiplier", param);
