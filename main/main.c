@@ -17,7 +17,8 @@
 #include "esp_wifi.h"
 
 #include "driver/gpio.h"
-#include "soc/gpio_struct.h"
+#include "hal/gpio_ll.h"
+#include "soc/gpio_reg.h"
 #include "esp_rom_sys.h"
 
 #include "wifi_manager.h"
@@ -59,15 +60,20 @@ static gateway_config_t s_cfg = {
     .mqtt_client_id = "node_pulse_003",
 };
 
-// Encoder input
+// Encoder input and quadrature output
+#if CONFIG_IDF_TARGET_ESP32C3
+#define ENC_A GPIO_NUM_3
+#define ENC_B GPIO_NUM_4
+#define OUT_A GPIO_NUM_5
+#define OUT_B GPIO_NUM_7
+#else
 #define ENC_A GPIO_NUM_32
 #define ENC_B GPIO_NUM_33
-#define ENC_PULL_UP GPIO_PULLUP_ENABLE
-#define ENC_PULL_DOWN GPIO_PULLDOWN_DISABLE
-
-// Quadrature output
 #define OUT_A GPIO_NUM_22
 #define OUT_B GPIO_NUM_23
+#endif
+#define ENC_PULL_UP GPIO_PULLUP_ENABLE
+#define ENC_PULL_DOWN GPIO_PULLDOWN_DISABLE
 
 // LED
 #define LED_GPIO GPIO_NUM_2
@@ -121,7 +127,11 @@ static volatile int g_swap_pluse_enabled = SWAP_PLUSE_DEFAULT;
 
 // Core
 #define CORE_NET 0
+#if CONFIG_FREERTOS_UNICORE
+#define CORE_ENCODER 0
+#else
 #define CORE_ENCODER 1
+#endif
 
 // =====================================================
 // ===================== ESPNOW TYPES ===================
@@ -222,17 +232,10 @@ static const int8_t enc_transition_table[4][4] = {
 
 static inline int IRAM_ATTR gpio_get_level_fast(gpio_num_t pin)
 {
-    if (pin < 32)
-    {
-        return (GPIO.in >> pin) & 0x1;
-    }
-    else
-    {
-        return (GPIO.in1.data >> (pin - 32)) & 0x1;
-    }
+    return gpio_ll_get_level(&GPIO, pin);
 }
 
-static inline void IRAM_ATTR gpio_set_level_fast_out22_23(int a, int b)
+static inline void IRAM_ATTR gpio_set_level_fast_ab(int a, int b)
 {
     uint32_t set_mask = 0;
     uint32_t clr_mask = 0;
@@ -246,8 +249,8 @@ static inline void IRAM_ATTR gpio_set_level_fast_out22_23(int a, int b)
     else
         clr_mask |= (1U << OUT_B);
 
-    GPIO.out_w1ts = set_mask;
-    GPIO.out_w1tc = clr_mask;
+    REG_WRITE(GPIO_OUT_W1TS_REG, set_mask);
+    REG_WRITE(GPIO_OUT_W1TC_REG, clr_mask);
 }
 
 static inline void IRAM_ATTR quad_step_fast(int dir)
@@ -261,7 +264,7 @@ static inline void IRAM_ATTR quad_step_fast(int dir)
         quad_state = (quad_state + 3) & 0x03;
     }
 
-    gpio_set_level_fast_out22_23(
+    gpio_set_level_fast_ab(
         quad_table[quad_state][0],
         quad_table[quad_state][1]);
 }
@@ -353,7 +356,7 @@ static void pulse_reset_all(void)
     g_pending_out_steps = 0;
     quad_state = 0;
 
-    gpio_set_level_fast_out22_23(
+    gpio_set_level_fast_ab(
         quad_table[quad_state][0],
         quad_table[quad_state][1]);
     portEXIT_CRITICAL(&g_output_mux);
@@ -740,7 +743,7 @@ static void gpio_init_all(void)
     last_B = gpio_get_level_fast(ENC_B);
     last_enc_state = (last_A << 1) | last_B;
 
-    gpio_set_level_fast_out22_23(
+    gpio_set_level_fast_ab(
         quad_table[quad_state][0],
         quad_table[quad_state][1]);
 
