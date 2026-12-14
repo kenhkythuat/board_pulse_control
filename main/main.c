@@ -56,7 +56,7 @@ static gateway_config_t s_cfg = {
     .mqtt_uri = "mqtt://161.248.146.170:1883",
     .mqtt_user = "thuanphat",
     .mqtt_pass = "123456789",
-    .mqtt_client_id = "node_pulse_004",
+    .mqtt_client_id = "node_pulse_003",
 };
 
 // Encoder input
@@ -89,8 +89,9 @@ static gateway_config_t s_cfg = {
 #define MODE_2_TIMER_SEC_DEFAULT 0
 #define MODE_3_TIMER_SEC_DEFAULT 0
 #define MODE_3_AUTO_SWITCH_DEFAULT 1
+#define SWAP_PLUSE_DEFAULT 1
 #define NVS_NAMESPACE "pulse_cfg"
-#define NVS_CONFIG_VERSION 6
+#define NVS_CONFIG_VERSION 7
 
 static volatile int g_scale_factor = SCALE_FACTOR_DEFAULT;
 static volatile int g_scale_base = SCALE_BASE_DEFAULT;
@@ -106,6 +107,7 @@ static int g_mode_timers_sec[MODE_COUNT] = {
 static volatile int g_current_mode = CURRENT_MODE_DEFAULT;
 static volatile TickType_t g_mode_enter_tick = 0;
 static int g_mode3_auto_switch_enabled = MODE_3_AUTO_SWITCH_DEFAULT;
+static volatile int g_swap_pluse_enabled = SWAP_PLUSE_DEFAULT;
 
 // Timing
 #define TIMEOUT_MS 5000
@@ -526,6 +528,37 @@ static esp_err_t save_mode3_auto_switch_to_nvs(int enabled)
     return err;
 }
 
+static esp_err_t save_swap_pluse_to_nvs(int enabled)
+{
+    if (!is_valid_switch_mode(enabled))
+    {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    nvs_handle_t handle;
+    esp_err_t err = nvs_open(NVS_NAMESPACE, NVS_READWRITE, &handle);
+    if (err != ESP_OK)
+    {
+        ESP_LOGE(TAG, "NVS open failed while saving swap_pluse: %s",
+                 esp_err_to_name(err));
+        return err;
+    }
+
+    err = nvs_set_i32(handle, "swap_pluse", enabled);
+    if (err == ESP_OK)
+    {
+        err = nvs_commit(handle);
+    }
+    if (err != ESP_OK)
+    {
+        ESP_LOGE(TAG, "NVS save failed key=swap_pluse value=%d: %s",
+                 enabled,
+                 esp_err_to_name(err));
+    }
+    nvs_close(handle);
+    return err;
+}
+
 static void apply_mode_scale(int mode)
 {
     int multiplier = g_mode_multipliers[mode - 1];
@@ -556,6 +589,7 @@ static void load_mode_config_from_nvs(void)
             ESP_ERROR_CHECK_WITHOUT_ABORT(nvs_set_i32(handle, key, g_mode_multipliers[mode - 1]));
         }
 
+        ESP_ERROR_CHECK_WITHOUT_ABORT(nvs_set_i32(handle, "swap_pluse", g_swap_pluse_enabled));
         ESP_ERROR_CHECK_WITHOUT_ABORT(nvs_set_i32(handle, "cfg_version", NVS_CONFIG_VERSION));
         ESP_ERROR_CHECK_WITHOUT_ABORT(nvs_commit(handle));
     }
@@ -594,11 +628,18 @@ static void load_mode_config_from_nvs(void)
         g_mode3_auto_switch_enabled = (int)mode3_auto_switch;
     }
 
+    int32_t swap_pluse = g_swap_pluse_enabled;
+    err = nvs_get_i32(handle, "swap_pluse", &swap_pluse);
+    if (err == ESP_OK && is_valid_switch_mode((int)swap_pluse))
+    {
+        g_swap_pluse_enabled = (int)swap_pluse;
+    }
+
     nvs_close(handle);
     apply_mode_scale(g_current_mode);
     g_mode_enter_tick = xTaskGetTickCount();
 
-    ESP_LOGI(TAG, "Loaded mode config | current=%d m1=%d m2=%d m3=%d t1=%d t2=%d t3=%d m3_auto_switch=%d",
+    ESP_LOGI(TAG, "Loaded mode config | current=%d m1=%d m2=%d m3=%d t1=%d t2=%d t3=%d m3_auto_switch=%d swap_pluse=%d",
              g_current_mode,
              g_mode_multipliers[0],
              g_mode_multipliers[1],
@@ -606,7 +647,8 @@ static void load_mode_config_from_nvs(void)
              g_mode_timers_sec[0],
              g_mode_timers_sec[1],
              g_mode_timers_sec[2],
-             g_mode3_auto_switch_enabled);
+             g_mode3_auto_switch_enabled,
+             g_swap_pluse_enabled);
 }
 
 static esp_err_t set_current_mode(int mode)
@@ -659,6 +701,17 @@ static esp_err_t set_mode3_auto_switch_enabled(int enabled)
 
     g_mode3_auto_switch_enabled = enabled;
     return save_mode3_auto_switch_to_nvs(enabled);
+}
+
+static esp_err_t set_swap_pluse_enabled(int enabled)
+{
+    if (!is_valid_switch_mode(enabled))
+    {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    g_swap_pluse_enabled = enabled;
+    return save_swap_pluse_to_nvs(enabled);
 }
 
 // =====================================================
@@ -917,9 +970,10 @@ static void output_drain_task(void *arg)
             }
 
             esp_rom_delay_us(OUT_STEP_GAP_US);
+            int physical_dir = g_swap_pluse_enabled ? -out_dir : out_dir;
 
             portENTER_CRITICAL(&g_output_mux);
-            quad_step_fast(out_dir);
+            quad_step_fast(physical_dir);
             g_pulse.out_count += out_dir;
             g_pulse.total_ml = pulse_count_to_ml(g_pulse.out_count);
             portEXIT_CRITICAL(&g_output_mux);
@@ -980,7 +1034,7 @@ static void encoder_maint_task(void *arg)
                 int enc_a = gpio_get_level_fast(ENC_A);
                 int enc_b = gpio_get_level_fast(ENC_B);
 
-                ESP_LOGI(TAG, "Pulse live | mode=%d in=%d out=%d pending=%d acc=%d scale=%d/%d enc=%d%d",
+                ESP_LOGI(TAG, "Pulse live | mode=%d in=%d out=%d pending=%d acc=%d scale=%d/%d swap_pluse=%d enc=%d%d",
                          g_current_mode,
                          g_pulse.in_count,
                          g_pulse.out_count,
@@ -988,6 +1042,7 @@ static void encoder_maint_task(void *arg)
                          g_pulse.acc,
                          g_scale_factor,
                          g_scale_base,
+                         g_swap_pluse_enabled,
                          enc_a,
                          enc_b);
                 g_last_debug_log_tick = now;
@@ -1093,13 +1148,13 @@ static void publish_pulse_session_telemetry(const pulse_session_snapshot_t *snap
         return;
     }
 
-    char payload[320];
+    char payload[448];
     int pulse_multiplier = g_mode_multipliers[g_current_mode - 1];
     const char *device_status = "ok";
 
     // Omitting ts lets the server assign the authoritative timestamp.
     snprintf(payload, sizeof(payload),
-             "{\"data\":{\"pulse_raw\":%d,\"pulse_multiplier\":%d,\"pulse_total\":%d,\"out_count\":%d,\"current_mode\":%d,\"mode_1_multiplier\":%d,\"mode_2_multiplier\":%d,\"mode_3_multiplier\":%d,\"mode_3_auto_switch\":%d,\"device_status\":\"%s\"}}",
+             "{\"data\":{\"pulse_raw\":%d,\"pulse_multiplier\":%d,\"pulse_total\":%d,\"out_count\":%d,\"current_mode\":%d,\"mode_1_multiplier\":%d,\"mode_2_multiplier\":%d,\"mode_3_multiplier\":%d,\"mode_3_auto_switch\":%d,\"swap_pluse\":%d,\"device_status\":\"%s\"}}",
              snapshot->in_count,
              pulse_multiplier,
              snapshot->total_ml,
@@ -1109,6 +1164,7 @@ static void publish_pulse_session_telemetry(const pulse_session_snapshot_t *snap
              g_mode_multipliers[1],
              g_mode_multipliers[2],
              g_mode3_auto_switch_enabled,
+             g_swap_pluse_enabled,
              device_status);
 
     thingsboard_client_send_telemetry(payload);
@@ -1140,15 +1196,16 @@ static void publish_keep_alive_telemetry(void)
         return;
     }
 
-    char payload[192];
+    char payload[256];
     int pulse_multiplier = g_mode_multipliers[g_current_mode - 1];
 
     // Omitting ts lets the server assign the authoritative timestamp.
     snprintf(payload, sizeof(payload),
-             "{\"data\":{\"keep_alive\":1,\"pulse_multiplier\":%d,\"current_mode\":%d,\"mode_3_auto_switch\":%d,\"device_status\":\"ok\"}}",
+             "{\"data\":{\"keep_alive\":1,\"pulse_multiplier\":%d,\"current_mode\":%d,\"mode_3_auto_switch\":%d,\"swap_pluse\":%d,\"device_status\":\"ok\"}}",
              pulse_multiplier,
              g_current_mode,
-             g_mode3_auto_switch_enabled);
+             g_mode3_auto_switch_enabled,
+             g_swap_pluse_enabled);
 
     thingsboard_client_send_telemetry(payload);
 }
@@ -1215,6 +1272,40 @@ static void handle_set_switch_mode_cmd(const char *ack_to, cJSON *param)
     }
 
     ESP_LOGI(TAG, "MQTT CMD => MODE 3 AUTO SWITCH %s", enabled ? "ON" : "OFF");
+    publish_ack_ok(ack_to);
+}
+
+static void handle_set_swap_pluse_cmd(const char *ack_to, cJSON *param)
+{
+    if (param == NULL) {
+        publish_ack_error(ack_to, "missing param");
+        return;
+    }
+
+    cJSON *swap_pluse = cJSON_GetObjectItem(param, "swap_pluse");
+    if (swap_pluse == NULL) {
+        swap_pluse = cJSON_GetObjectItem(param, "swap_pulse");
+    }
+    if (!cJSON_IsNumber(swap_pluse)) {
+        publish_ack_error(ack_to, "invalid swap_pluse");
+        return;
+    }
+
+    int enabled = swap_pluse->valueint;
+    if (!is_valid_switch_mode(enabled)) {
+        publish_ack_error(ack_to, "invalid swap_pluse");
+        return;
+    }
+
+    esp_err_t err = set_swap_pluse_enabled(enabled);
+    if (err != ESP_OK) {
+        publish_ack_esp_error(ack_to, "save swap_pluse failed", err);
+        return;
+    }
+
+    ESP_LOGI(TAG, "MQTT CMD => SWAP PLUSE %d | output_order=%s",
+             enabled,
+             enabled ? "B-before-A" : "A-before-B");
     publish_ack_ok(ack_to);
 }
 
@@ -1325,6 +1416,9 @@ static void process_command_message(const char *topic, const char *data, int dat
     } else if (strcmp(cmd->valuestring, "set_switch mode") == 0 ||
                strcmp(cmd->valuestring, "set_switch_mode") == 0) {
         handle_set_switch_mode_cmd("set_switch mode", param);
+    } else if (strcmp(cmd->valuestring, "set_swap_pluse") == 0 ||
+               strcmp(cmd->valuestring, "set_swap_pulse") == 0) {
+        handle_set_swap_pluse_cmd("set_swap_pluse", param);
     } else if (strcmp(cmd->valuestring, "mode_1_set_pulse_multiplier") == 0) {
         handle_set_mode_pulse_multiplier_cmd(1, "mode_1_set_pulse_multiplier", param);
     } else if (strcmp(cmd->valuestring, "mode_2_set_pulse_multiplier") == 0) {
