@@ -37,8 +37,8 @@ static char s_tbmq_ack_topic[BOARD_TOPIC_MAX_LEN] = {0};
 // =====================================================
 
 // WiFi
-#define WIFI_SSID "CX Phu Thinh"
-#define WIFI_PASSWORD "12345679"
+#define WIFI_SSID "Technical IOT"
+#define WIFI_PASSWORD "123456879"
 
 // TBMQ
 typedef struct
@@ -77,7 +77,11 @@ static gateway_config_t s_cfg = {
 
 // LED
 #define LED_GPIO GPIO_NUM_2
+#if CONFIG_IDF_TARGET_ESP32C3
+#define CONFIG_BUTTON_GPIO GPIO_NUM_9
+#else
 #define CONFIG_BUTTON_GPIO GPIO_NUM_0
+#endif
 
 // Scale / volume
 #define ML_PER_PULSE_NUM 25
@@ -1138,6 +1142,18 @@ static void publish_ack_esp_error(const char *ack_to, const char *prefix, esp_er
     publish_ack_error(ack_to, desc);
 }
 
+static const char *wifi_rssi_json_value(char *value, size_t size)
+{
+    int rssi;
+    if (esp_wifi_sta_get_rssi(&rssi) != ESP_OK)
+    {
+        return "null";
+    }
+
+    snprintf(value, size, "%d", rssi);
+    return value;
+}
+
 static void publish_pulse_session_telemetry(const pulse_session_snapshot_t *snapshot)
 {
     if (snapshot == NULL)
@@ -1152,12 +1168,13 @@ static void publish_pulse_session_telemetry(const pulse_session_snapshot_t *snap
     }
 
     char payload[448];
+    char rssi_value[16];
     int pulse_multiplier = g_mode_multipliers[g_current_mode - 1];
     const char *device_status = "ok";
 
     // Omitting ts lets the server assign the authoritative timestamp.
     snprintf(payload, sizeof(payload),
-             "{\"data\":{\"pulse_raw\":%d,\"pulse_multiplier\":%d,\"pulse_total\":%d,\"out_count\":%d,\"current_mode\":%d,\"mode_1_multiplier\":%d,\"mode_2_multiplier\":%d,\"mode_3_multiplier\":%d,\"mode_3_auto_switch\":%d,\"swap_pluse\":%d,\"device_status\":\"%s\"}}",
+             "{\"data\":{\"pulse_raw\":%d,\"pulse_multiplier\":%d,\"pulse_total\":%d,\"out_count\":%d,\"current_mode\":%d,\"mode_1_multiplier\":%d,\"mode_2_multiplier\":%d,\"mode_3_multiplier\":%d,\"mode_3_auto_switch\":%d,\"swap_pluse\":%d,\"wifi_rssi_dbm\":%s,\"device_status\":\"%s\"}}",
              snapshot->in_count,
              pulse_multiplier,
              snapshot->total_ml,
@@ -1168,6 +1185,7 @@ static void publish_pulse_session_telemetry(const pulse_session_snapshot_t *snap
              g_mode_multipliers[2],
              g_mode3_auto_switch_enabled,
              g_swap_pluse_enabled,
+             wifi_rssi_json_value(rssi_value, sizeof(rssi_value)),
              device_status);
 
     thingsboard_client_send_telemetry(payload);
@@ -1200,15 +1218,17 @@ static void publish_keep_alive_telemetry(void)
     }
 
     char payload[256];
+    char rssi_value[16];
     int pulse_multiplier = g_mode_multipliers[g_current_mode - 1];
 
     // Omitting ts lets the server assign the authoritative timestamp.
     snprintf(payload, sizeof(payload),
-             "{\"data\":{\"keep_alive\":1,\"pulse_multiplier\":%d,\"current_mode\":%d,\"mode_3_auto_switch\":%d,\"swap_pluse\":%d,\"device_status\":\"ok\"}}",
+             "{\"data\":{\"keep_alive\":1,\"pulse_multiplier\":%d,\"current_mode\":%d,\"mode_3_auto_switch\":%d,\"swap_pluse\":%d,\"wifi_rssi_dbm\":%s,\"device_status\":\"ok\"}}",
              pulse_multiplier,
              g_current_mode,
              g_mode3_auto_switch_enabled,
-             g_swap_pluse_enabled);
+             g_swap_pluse_enabled,
+             wifi_rssi_json_value(rssi_value, sizeof(rssi_value)));
 
     thingsboard_client_send_telemetry(payload);
 }
@@ -1445,18 +1465,31 @@ static void tbmq_message_callback(const char *topic, const char *data, int data_
     process_command_message(topic, data, data_len);
 }
 
+static void restart_for_wifi_config(void)
+{
+#if CONFIG_IDF_TARGET_ESP32C3
+    // Release the boot strap before restarting.
+    while (gpio_get_level(CONFIG_BUTTON_GPIO) == 0)
+    {
+        vTaskDelay(pdMS_TO_TICKS(50));
+    }
+#endif
+    esp_restart();
+}
+
 static void config_button_task(void *arg)
 {
     while (1)
     {
         if (wifi_manager_check_hold_low_ms(CONFIG_BUTTON_GPIO, CONFIG_BUTTON_HOLD_MS))
         {
-            ESP_LOGW(TAG, "IO0 held low for %d ms, switching to WiFi config portal", CONFIG_BUTTON_HOLD_MS);
+            ESP_LOGW(TAG, "GPIO%d held low for %d ms, switching to WiFi config portal",
+                     CONFIG_BUTTON_GPIO, CONFIG_BUTTON_HOLD_MS);
             blink_led_once(200);
             if (wifi_manager_request_config_portal_on_next_boot())
             {
                 vTaskDelay(pdMS_TO_TICKS(200));
-                esp_restart();
+                restart_for_wifi_config();
             }
             ESP_LOGE(TAG, "Failed to set config portal boot flag");
         }
@@ -1508,7 +1541,7 @@ void app_main(void)
     {
         ESP_LOGW(TAG, "Boot button held low, forcing WiFi config portal");
         ESP_ERROR_CHECK(wifi_manager_request_config_portal_on_next_boot() ? ESP_OK : ESP_FAIL);
-        esp_restart();
+        restart_for_wifi_config();
     }
 
     ESP_ERROR_CHECK(gpio_isr_handler_add(ENC_A, encoder_isr, NULL));

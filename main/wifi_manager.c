@@ -74,6 +74,16 @@ static void wifi_event_handler(void *arg,
             return;
         }
 
+        const wifi_event_sta_disconnected_t *event = event_data;
+        if (event != NULL)
+        {
+            ESP_LOGW(TAG, "STA disconnected | ssid='%.*s' bssid=%02X:%02X:%02X:%02X:%02X:%02X reason=%u rssi=%d",
+                     (int)event->ssid_len, (const char *)event->ssid,
+                     event->bssid[0], event->bssid[1], event->bssid[2],
+                     event->bssid[3], event->bssid[4], event->bssid[5],
+                     (unsigned)event->reason, (int)event->rssi);
+        }
+
         if (s_retry_num < WIFI_MAX_RETRY)
         {
             esp_wifi_connect();
@@ -280,6 +290,9 @@ void wifi_manager_prepare_boot_info(const char *default_ssid,
             strlcpy(boot_info->password, default_password, sizeof(boot_info->password));
         }
     }
+
+    ESP_LOGI(TAG, "WiFi config source=%s | SSID='%s'",
+             boot_info->credentials_saved ? "saved" : "default", boot_info->ssid);
 
     boot_info->portal_mode = read_portal_boot_flag() || boot_info->ssid[0] == '\0';
     boot_info->started = boot_info->ssid[0] != '\0';
