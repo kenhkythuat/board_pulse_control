@@ -3,6 +3,12 @@
 
 # Hello World Example
 
+## ESP32-C3 Board Pulse Control
+
+- [Quy trình phát hành firmware OTA](docs/iot/ota/implementation.md)
+- [Luồng OTA qua bàn phím ESP-NOW](docs/iot/ota/flow.md)
+- [Xử lý lỗi OTA](docs/iot/ota/exceptions.md)
+
 Starts a FreeRTOS task to print "Hello World".
 
 (See the README.md file in the upper level 'examples' directory for more information about examples.)

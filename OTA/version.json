@@ -1,5 +1,5 @@
 {
-  "version": "1.0.0",
+  "version": "1.0.1",
   "firmware_url": "https://raw.githubusercontent.com/kenhkythuat/board_pulse_control/port/esp32c3/OTA/file.bin",
-  "size": 897504
+  "size": 1110816
 }

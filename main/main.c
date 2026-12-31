@@ -26,6 +26,7 @@
 #include "esp_rom_sys.h"
 
 #include "wifi_manager.h"
+#include "pulse_ota.h"
 #include "thingsboard_client.h"
 #include "board_identity.h"
 
@@ -209,6 +210,7 @@ static volatile TickType_t g_last_debug_log_tick = 0;
 static volatile bool g_request_reset_session = false;
 static portMUX_TYPE g_output_mux = portMUX_INITIALIZER_UNLOCKED;
 static volatile int g_pending_out_steps = 0;
+static bool s_output_step_active;
 static TaskHandle_t s_output_drain_task_handle = NULL;
 
 // quadrature state
@@ -228,7 +230,7 @@ static volatile uint8_t last_enc_state = 0;
 
 // Preserve the original input direction convention:
 // 00 -> 01 -> 11 -> 10 -> 00 is positive.
-static const int8_t enc_transition_table[4][4] = {
+static const DRAM_ATTR int8_t enc_transition_table[4][4] = {
     {0, 1, -1, 0},
     {-1, 0, 0, 1},
     {1, 0, 0, -1},
@@ -918,6 +920,19 @@ static void espnow_init_slave(void)
 
 static TaskHandle_t s_wifi_setup_task;
 static uint32_t s_wifi_setup_status;
+static uint32_t s_ota_status;
+static bool s_ota_ready;
+#define OTA_TASK_REQUEST UINT32_C(0x80000000)
+
+static bool pulse_idle_for_ota(void)
+{
+    portENTER_CRITICAL(&g_output_mux);
+    bool idle = !encoder_is_busy() && !s_output_step_active &&
+                g_pending_out_steps == 0 && g_pulse.in_count == 0 &&
+                g_pulse.out_count == 0 && g_pulse.acc == 0;
+    portEXIT_CRITICAL(&g_output_mux);
+    return idle;
+}
 
 static void paired_wifi_setup_task(void *arg)
 {
@@ -925,11 +940,30 @@ static void paired_wifi_setup_task(void *arg)
     for (;;) {
         uint32_t token;
         if (xTaskNotifyWait(0, 0, &token, portMAX_DELAY) != pdTRUE) continue;
+        bool ota = (token & OTA_TASK_REQUEST) != 0;
+        token &= ~OTA_TASK_REQUEST;
         espnow_link_pause_satellite(true);
         TickType_t start = xTaskGetTickCount();
         while (!espnow_link_satellite_is_paused() &&
                xTaskGetTickCount() - start < pdMS_TO_TICKS(3000)) {
             vTaskDelay(pdMS_TO_TICKS(20));
+        }
+        if (ota) {
+            uint8_t result = PULSE_OTA_BUSY;
+            if (espnow_link_satellite_is_paused() && pulse_idle_for_ota()) {
+                esp_err_t err = wifi_manager_connect_paired_saved();
+                if (err == ESP_OK) {
+                    result = pulse_ota_run(token, pulse_idle_for_ota);
+                } else {
+                    ESP_LOGW(TAG, "Pulse OTA Wi-Fi: %s", esp_err_to_name(err));
+                    result = PULSE_OTA_WIFI_ERROR;
+                }
+                wifi_manager_disconnect_paired();
+            }
+            __atomic_store_n(&s_ota_status, token | ((uint32_t)result << 24), __ATOMIC_RELEASE);
+            espnow_link_pause_satellite(false);
+            ESP_LOGI(TAG, "Pulse OTA token=%" PRIu32 " result=%u", token, (unsigned)result);
+            continue;
         }
         esp_err_t err = espnow_link_satellite_is_paused() ?
                         wifi_manager_run_paired_portal() : ESP_ERR_TIMEOUT;
@@ -943,6 +977,31 @@ static void paired_wifi_setup_task(void *arg)
 static esp_err_t handle_pulse_config(pulse_config_field_t field, bool write,
                                      uint32_t *value)
 {
+    uint32_t ota = __atomic_load_n(&s_ota_status, __ATOMIC_ACQUIRE);
+    if (field == PULSE_OTA) {
+        if (!write) {
+            *value = ota;
+            return ESP_OK;
+        }
+        uint32_t token = *value;
+        if (token == 0 || (token & ~PULSE_OTA_TOKEN_MASK)) return ESP_ERR_INVALID_ARG;
+        if (!__atomic_load_n(&s_ota_ready, __ATOMIC_ACQUIRE)) return ESP_ERR_INVALID_STATE;
+        if ((ota & PULSE_OTA_TOKEN_MASK) == token) {
+            *value = ota;
+            return ESP_OK;
+        }
+        uint32_t wifi = __atomic_load_n(&s_wifi_setup_status, __ATOMIC_ACQUIRE);
+        if (!pulse_idle_for_ota() || (ota >> 24) == PULSE_OTA_PENDING ||
+            (wifi & ~PULSE_WIFI_SETUP_TOKEN_MASK) == PULSE_WIFI_SETUP_PENDING) {
+            *value = token | ((uint32_t)PULSE_OTA_BUSY << 24);
+            return ESP_OK;
+        }
+        *value = token | ((uint32_t)PULSE_OTA_PENDING << 24);
+        __atomic_store_n(&s_ota_status, *value, __ATOMIC_RELEASE);
+        xTaskNotify(s_wifi_setup_task, token | OTA_TASK_REQUEST, eSetValueWithOverwrite);
+        return ESP_OK;
+    }
+    if (write && (ota >> 24) == PULSE_OTA_PENDING) return ESP_ERR_INVALID_STATE;
     if (write && (encoder_is_busy() || g_pending_out_steps != 0 ||
                   g_pulse.in_count != 0 || g_pulse.out_count != 0)) {
         return ESP_ERR_INVALID_STATE;
@@ -1084,6 +1143,7 @@ static void output_drain_task(void *arg)
                 g_pending_out_steps++;
                 out_dir = -1;
             }
+            s_output_step_active = out_dir != 0;
             portEXIT_CRITICAL(&g_output_mux);
 
             if (out_dir == 0)
@@ -1098,6 +1158,7 @@ static void output_drain_task(void *arg)
             quad_step_fast(physical_dir);
             g_pulse.out_count += out_dir;
             g_pulse.total_ml = pulse_count_to_ml(g_pulse.out_count);
+            s_output_step_active = false;
             portEXIT_CRITICAL(&g_output_mux);
         }
     }
@@ -1632,13 +1693,15 @@ void app_main(void)
     load_mode_config_from_nvs();
     gpio_init_all();
     led_init();
-    xTaskCreatePinnedToCore(output_drain_task, "output_drain_task", 2048, NULL, 10, &s_output_drain_task_handle, CORE_ENCODER);
+    BaseType_t output_ok = xTaskCreatePinnedToCore(output_drain_task, "output_drain_task", 2048,
+                                                  NULL, 10, &s_output_drain_task_handle, CORE_ENCODER);
 
     ESP_ERROR_CHECK(gpio_isr_handler_add(ENC_A, encoder_isr, NULL));
     ESP_ERROR_CHECK(gpio_isr_handler_add(ENC_B, encoder_isr, NULL));
 
-    xTaskCreatePinnedToCore(encoder_maint_task, "encoder_maint_task", 3072, NULL, 8, NULL, CORE_ENCODER);
-    if (xTaskCreate(paired_wifi_setup_task, "pulse_wifi_setup", 4096, NULL, 4,
+    BaseType_t encoder_ok = xTaskCreatePinnedToCore(encoder_maint_task, "encoder_maint_task", 3072,
+                                                   NULL, 8, NULL, CORE_ENCODER);
+    if (xTaskCreate(paired_wifi_setup_task, "pulse_wifi_setup", 10240, NULL, 4,
                     &s_wifi_setup_task) != pdPASS) {
         ESP_LOGW(TAG, "Pulse Wi-Fi setup task unavailable");
     }
@@ -1646,6 +1709,10 @@ void app_main(void)
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "Paired ESP-NOW unavailable: %s", esp_err_to_name(ret));
     }
+    bool self_test_ok = ret == ESP_OK && espnow_link_is_started() &&
+                        s_wifi_setup_task != NULL && output_ok == pdPASS && encoder_ok == pdPASS;
+    __atomic_store_n(&s_ota_status, pulse_ota_check_boot(self_test_ok), __ATOMIC_RELEASE);
+    __atomic_store_n(&s_ota_ready, self_test_ok, __ATOMIC_RELEASE);
 }
 
 

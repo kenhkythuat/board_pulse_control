@@ -876,6 +876,43 @@ esp_err_t wifi_manager_run_paired_portal(void)
     return err;
 }
 
+esp_err_t wifi_manager_connect_paired_saved(void)
+{
+    if (s_wifi_event_group == NULL ||
+        !__atomic_load_n(&s_paired_portal, __ATOMIC_ACQUIRE)) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    wifi_manager_boot_info_t saved = {0};
+    if (!load_saved_credentials(saved.ssid, sizeof(saved.ssid),
+                                saved.password, sizeof(saved.password))) {
+        return ESP_ERR_NOT_FOUND;
+    }
+    wifi_config_t config = {0};
+    memcpy(config.sta.ssid, saved.ssid, strlen(saved.ssid));
+    memcpy(config.sta.password, saved.password, strlen(saved.password));
+    config.sta.threshold.authmode = saved.password[0] ? WIFI_AUTH_WPA2_PSK : WIFI_AUTH_OPEN;
+    config.sta.pmf_cfg.capable = true;
+    xEventGroupClearBits(s_wifi_event_group, WIFI_CONNECTED_BIT | WIFI_FAIL_BIT);
+    esp_err_t err = esp_wifi_set_config(WIFI_IF_STA, &config);
+    if (err == ESP_OK) err = esp_wifi_connect();
+    if (err != ESP_OK) return err;
+    EventBits_t bits = xEventGroupWaitBits(s_wifi_event_group, WIFI_CONNECTED_BIT | WIFI_FAIL_BIT,
+                                          pdFALSE, pdFALSE, pdMS_TO_TICKS(20000));
+    if (bits & WIFI_FAIL_BIT) return ESP_FAIL;
+    return (bits & WIFI_CONNECTED_BIT) ? ESP_OK : ESP_ERR_TIMEOUT;
+}
+
+void wifi_manager_disconnect_paired(void)
+{
+    if (s_wifi_event_group == NULL) return;
+    xEventGroupClearBits(s_wifi_event_group, WIFI_FAIL_BIT);
+    if (esp_wifi_disconnect() == ESP_OK) {
+        (void)xEventGroupWaitBits(s_wifi_event_group, WIFI_FAIL_BIT,
+                                  pdFALSE, pdFALSE, pdMS_TO_TICKS(1500));
+    }
+    xEventGroupClearBits(s_wifi_event_group, WIFI_CONNECTED_BIT | WIFI_FAIL_BIT);
+}
+
 bool wifi_manager_is_config_portal_mode(void)
 {
     return s_portal_mode;
