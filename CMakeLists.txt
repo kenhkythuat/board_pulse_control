@@ -6,4 +6,5 @@ set(PULSE_ESPNOW_COMPONENT_DIR "${CMAKE_CURRENT_LIST_DIR}/../KEYBOARD_PHUONG_NAM
     CACHE PATH "Shared ESP-NOW component directory")
 list(APPEND EXTRA_COMPONENT_DIRS "${PULSE_ESPNOW_COMPONENT_DIR}")
 include($ENV{IDF_PATH}/tools/cmake/project.cmake)
+set(PROJECT_VER "1.0.0")
 project(board_pulse_control)
