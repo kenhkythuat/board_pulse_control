@@ -14,16 +14,28 @@
 #include "esp_netif.h"
 #include "esp_system.h"
 #include "esp_wifi.h"
+#include "lwip/sockets.h"
 #include "nvs.h"
 
 #define WIFI_CONNECTED_BIT BIT0
 #define WIFI_FAIL_BIT BIT1
+#define WIFI_PORTAL_SAVED_BIT BIT2
 #define WIFI_MAX_RETRY 10
+#define PAIRED_PORTAL_TIMEOUT_MS 300000U
+#define PAIRED_WIFI_TRIAL_MS 20000U
+#define PAIRED_AP_SSID "ESP32-Pulse-Setup"
+#define PAIRED_AP_PASSWORD "PulseSetup"
 
 #define WIFI_CFG_NAMESPACE "wifi_cfg"
 #define WIFI_CFG_KEY_SSID "ssid"
 #define WIFI_CFG_KEY_PASS "pass"
 #define WIFI_CFG_KEY_PORTAL "portal"
+#define WIFI_CFG_KEY_CREDENTIALS "credentials"
+
+typedef struct {
+    char ssid[33];
+    char password[65];
+} stored_credentials_t;
 
 #define CONFIG_PORTAL_AP_SSID "ESP32-WIFI-CONFIG"
 #define CONFIG_PORTAL_AP_PASS ""
@@ -42,6 +54,8 @@ static bool s_event_loop_ready = false;
 static bool s_wifi_driver_ready = false;
 static esp_netif_t *s_sta_netif = NULL;
 static esp_netif_t *s_ap_netif = NULL;
+static bool s_paired_portal;
+static TickType_t s_paired_started;
 
 static void ensure_stack_ready(void);
 static bool load_saved_credentials(char *ssid, size_t ssid_size, char *password, size_t password_size);
@@ -60,6 +74,15 @@ static void wifi_event_handler(void *arg,
                                int32_t event_id,
                                void *event_data)
 {
+    if (__atomic_load_n(&s_paired_portal, __ATOMIC_ACQUIRE)) {
+        if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_DISCONNECTED) {
+            xEventGroupSetBits(s_wifi_event_group, WIFI_FAIL_BIT);
+        } else if (event_base == IP_EVENT && event_id == IP_EVENT_STA_GOT_IP &&
+                   ((ip_event_got_ip_t *)event_data)->esp_netif == s_sta_netif) {
+            xEventGroupSetBits(s_wifi_event_group, WIFI_CONNECTED_BIT);
+        }
+        return;
+    }
     if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_START)
     {
         ESP_LOGI(TAG, "WiFi started, connecting...");
@@ -156,8 +179,13 @@ static esp_err_t wifi_event_handler_register_once(void)
         return ESP_OK;
     }
 
-    ESP_ERROR_CHECK(esp_event_handler_register(WIFI_EVENT, ESP_EVENT_ANY_ID, &wifi_event_handler, NULL));
-    ESP_ERROR_CHECK(esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP, &wifi_event_handler, NULL));
+    esp_err_t err = esp_event_handler_register(WIFI_EVENT, ESP_EVENT_ANY_ID, &wifi_event_handler, NULL);
+    if (err != ESP_OK) return err;
+    err = esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP, &wifi_event_handler, NULL);
+    if (err != ESP_OK) {
+        (void)esp_event_handler_unregister(WIFI_EVENT, ESP_EVENT_ANY_ID, wifi_event_handler);
+        return err;
+    }
     registered = true;
     return ESP_OK;
 }
@@ -183,6 +211,17 @@ static bool load_saved_credentials(char *ssid, size_t ssid_size, char *password,
 
     size_t ssid_len = ssid_size;
     size_t pass_len = password_size;
+    stored_credentials_t record;
+    size_t size = sizeof(record);
+    err = nvs_get_blob(handle, WIFI_CFG_KEY_CREDENTIALS, &record, &size);
+    if (err == ESP_OK && size == sizeof(record) && record.ssid[0] &&
+        memchr(record.ssid, 0, sizeof(record.ssid)) &&
+        memchr(record.password, 0, sizeof(record.password))) {
+        bool fits = strlcpy(ssid, record.ssid, ssid_size) < ssid_size &&
+                    strlcpy(password, record.password, password_size) < password_size;
+        nvs_close(handle);
+        return fits;
+    }
 
     err = nvs_get_str(handle, WIFI_CFG_KEY_SSID, ssid, &ssid_len);
     if (err != ESP_OK || ssid[0] == '\0')
@@ -216,11 +255,13 @@ static esp_err_t save_credentials(const char *ssid, const char *password)
         return err;
     }
 
-    err = nvs_set_str(handle, WIFI_CFG_KEY_SSID, ssid);
-    if (err == ESP_OK)
-    {
-        err = nvs_set_str(handle, WIFI_CFG_KEY_PASS, password);
+    stored_credentials_t record = {0};
+    if (strlcpy(record.ssid, ssid, sizeof(record.ssid)) >= sizeof(record.ssid) ||
+        strlcpy(record.password, password, sizeof(record.password)) >= sizeof(record.password)) {
+        nvs_close(handle);
+        return ESP_ERR_INVALID_SIZE;
     }
+    err = nvs_set_blob(handle, WIFI_CFG_KEY_CREDENTIALS, &record, sizeof(record));
     if (err == ESP_OK)
     {
         err = nvs_commit(handle);
@@ -385,15 +426,44 @@ static esp_err_t send_config_page(httpd_req_t *req)
         "<form method='post' action='/save'>"
         "<label for='ssid'>WiFi SSID</label><input id='ssid' name='ssid' maxlength='32' required>"
         "<label for='password'>WiFi Password</label><input id='password' name='password' type='password' maxlength='64'>"
-        "<button type='submit'>Luu va khoi dong lai</button>"
+        "<button type='submit'>Kiem tra va luu</button>"
         "</form></div></body></html>";
 
     httpd_resp_set_type(req, "text/html");
     return httpd_resp_send(req, response, HTTPD_RESP_USE_STRLEN);
 }
 
+static bool request_targets_setup_ap(httpd_req_t *req)
+{
+    struct sockaddr_storage local = {0};
+    socklen_t len = sizeof(local);
+    esp_netif_ip_info_t ip;
+    if (esp_netif_get_ip_info(s_ap_netif, &ip) != ESP_OK || ip.ip.addr == 0 ||
+        getsockname(httpd_req_to_sockfd(req), (struct sockaddr *)&local, &len) != 0) {
+        return false;
+    }
+    if (local.ss_family == AF_INET && len >= sizeof(struct sockaddr_in)) {
+        const struct sockaddr_in *addr = (const struct sockaddr_in *)&local;
+        return addr->sin_addr.s_addr == ip.ip.addr;
+    }
+#if CONFIG_LWIP_IPV6
+    /* ESP-IDF HTTPD uses a dual-stack listener when IPv6 is enabled. */
+    if (local.ss_family == AF_INET6 && len >= sizeof(struct sockaddr_in6)) {
+        static const uint8_t mapped_prefix[12] = { [10] = 0xff, [11] = 0xff };
+        const struct sockaddr_in6 *addr = (const struct sockaddr_in6 *)&local;
+        const uint8_t *raw = (const uint8_t *)&addr->sin6_addr;
+        return memcmp(raw, mapped_prefix, sizeof(mapped_prefix)) == 0 &&
+               memcmp(raw + sizeof(mapped_prefix), &ip.ip.addr, sizeof(ip.ip.addr)) == 0;
+    }
+#endif
+    return false;
+}
+
 static esp_err_t config_root_get_handler(httpd_req_t *req)
 {
+    if (__atomic_load_n(&s_paired_portal, __ATOMIC_ACQUIRE) && !request_targets_setup_ap(req)) {
+        return httpd_resp_send_err(req, HTTPD_403_FORBIDDEN, "Use setup AP");
+    }
     return send_config_page(req);
 }
 
@@ -481,8 +551,117 @@ static bool extract_query_value(const char *query, const char *key, char *out, s
     return extract_form_value(query, key, out, out_size);
 }
 
+static bool decode_paired_field(const char *body, const char *key, char *out, size_t capacity)
+{
+    size_t key_len = strlen(key);
+    for (const char *start = body; *start;) {
+        const char *end = strchr(start, '&');
+        if (end == NULL) end = start + strlen(start);
+        if ((size_t)(end - start) > key_len && start[key_len] == '=' &&
+            memcmp(start, key, key_len) == 0) {
+            size_t len = 0;
+            for (const char *p = start + key_len + 1; p < end; ++p) {
+                unsigned char value = *p;
+                if (value == '%') {
+                    if (end - p < 3) return false;
+                    int hi = hex_to_int(p[1]), lo = hex_to_int(p[2]);
+                    if (hi < 0 || lo < 0) return false;
+                    value = (unsigned char)((hi << 4) | lo);
+                    p += 2;
+                } else if (value == '+') {
+                    value = ' ';
+                }
+                if (value == 0 || len >= capacity - 1U) return false;
+                out[len++] = (char)value;
+            }
+            out[len] = '\0';
+            return true;
+        }
+        start = *end ? end + 1 : end;
+    }
+    return false;
+}
+
+static TickType_t paired_portal_remaining(void)
+{
+    TickType_t elapsed = xTaskGetTickCount() - s_paired_started;
+    TickType_t limit = pdMS_TO_TICKS(PAIRED_PORTAL_TIMEOUT_MS);
+    return elapsed < limit ? limit - elapsed : 0;
+}
+
+static esp_err_t paired_save_post_handler(httpd_req_t *req)
+{
+    if (!request_targets_setup_ap(req)) {
+        return httpd_resp_send_err(req, HTTPD_403_FORBIDDEN, "Use setup AP");
+    }
+    if (req->method != HTTP_POST) {
+        return httpd_resp_send_err(req, HTTPD_405_METHOD_NOT_ALLOWED, "Use POST");
+    }
+    char body[384];
+    if (!req->content_len || req->content_len >= sizeof(body)) {
+        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid form length");
+    }
+    size_t count = 0;
+    while (count < req->content_len && paired_portal_remaining()) {
+        int n = httpd_req_recv(req, body + count, req->content_len - count);
+        if (n <= 0) break;
+        count += (size_t)n;
+    }
+    if (count != req->content_len || memchr(body, 0, count)) {
+        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid form");
+    }
+    body[count] = '\0';
+    stored_credentials_t credentials = {0};
+    if (!decode_paired_field(body, "ssid", credentials.ssid, sizeof(credentials.ssid)) ||
+        !credentials.ssid[0] ||
+        !decode_paired_field(body, "password", credentials.password, sizeof(credentials.password))) {
+        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid credentials");
+    }
+    size_t pass_len = strlen(credentials.password);
+    if ((pass_len && pass_len < 8) ||
+        (pass_len == 64 && strspn(credentials.password, "0123456789abcdefABCDEF") != 64)) {
+        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid password length or format");
+    }
+    if (!paired_portal_remaining() || (xEventGroupGetBits(s_wifi_event_group) & WIFI_PORTAL_SAVED_BIT)) {
+        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Session closed");
+    }
+
+    wifi_config_t candidate = {0};
+    memcpy(candidate.sta.ssid, credentials.ssid, strlen(credentials.ssid));
+    memcpy(candidate.sta.password, credentials.password, pass_len);
+    candidate.sta.threshold.authmode = pass_len ? WIFI_AUTH_WPA2_PSK : WIFI_AUTH_OPEN;
+    candidate.sta.pmf_cfg.capable = true;
+    xEventGroupClearBits(s_wifi_event_group, WIFI_CONNECTED_BIT | WIFI_FAIL_BIT);
+    esp_err_t err = esp_wifi_set_config(WIFI_IF_STA, &candidate);
+    if (err == ESP_OK) err = esp_wifi_connect();
+    EventBits_t bits = 0;
+    if (err == ESP_OK) {
+        TickType_t budget = paired_portal_remaining();
+        TickType_t trial = pdMS_TO_TICKS(PAIRED_WIFI_TRIAL_MS);
+        bits = xEventGroupWaitBits(s_wifi_event_group, WIFI_CONNECTED_BIT | WIFI_FAIL_BIT,
+                                   pdFALSE, pdFALSE, budget < trial ? budget : trial);
+    }
+    bool verified = (bits & WIFI_CONNECTED_BIT) && !(bits & WIFI_FAIL_BIT) && paired_portal_remaining();
+    if (verified) err = save_credentials(credentials.ssid, credentials.password);
+    if (esp_wifi_disconnect() == ESP_OK && !(bits & WIFI_FAIL_BIT)) {
+        (void)xEventGroupWaitBits(s_wifi_event_group, WIFI_FAIL_BIT, pdFALSE, pdFALSE,
+                                  pdMS_TO_TICKS(500));
+    }
+    if (!verified || err != ESP_OK) {
+        httpd_resp_set_status(req, "400 Bad Request");
+        httpd_resp_set_type(req, "text/html");
+        return httpd_resp_sendstr(req, "Wi-Fi check or save failed. <a href='/'>Try again</a>");
+    }
+    esp_err_t response = httpd_resp_sendstr(req, "Wi-Fi verified and saved.");
+    xEventGroupSetBits(s_wifi_event_group, WIFI_PORTAL_SAVED_BIT);
+    return response;
+}
+
 static esp_err_t config_save_post_handler(httpd_req_t *req)
 {
+    if (__atomic_load_n(&s_paired_portal, __ATOMIC_ACQUIRE)) {
+        return paired_save_post_handler(req);
+    }
     char ssid[33] = {0};
     char password[65] = {0};
 
@@ -589,10 +768,11 @@ static esp_err_t start_http_server(void)
         .handler = favicon_get_handler,
         .user_ctx = NULL};
 
-    ESP_ERROR_CHECK(httpd_register_uri_handler(s_http_server, &root));
-    ESP_ERROR_CHECK(httpd_register_uri_handler(s_http_server, &save));
-    ESP_ERROR_CHECK(httpd_register_uri_handler(s_http_server, &favicon));
-    return ESP_OK;
+    err = httpd_register_uri_handler(s_http_server, &root);
+    if (err == ESP_OK) err = httpd_register_uri_handler(s_http_server, &save);
+    if (err == ESP_OK) err = httpd_register_uri_handler(s_http_server, &favicon);
+    if (err != ESP_OK) (void)stop_http_server();
+    return err;
 }
 
 static esp_err_t stop_http_server(void)
@@ -640,6 +820,60 @@ void wifi_manager_start_config_portal(void)
     ESP_ERROR_CHECK(esp_netif_get_ip_info(s_ap_netif, &ip_info));
     ESP_LOGI(TAG, "Config portal started | SSID=%s | IP=" IPSTR,
              CONFIG_PORTAL_AP_SSID, IP2STR(&ip_info.ip));
+}
+
+esp_err_t wifi_manager_prepare_paired_portal(void)
+{
+    if (s_wifi_event_group == NULL) s_wifi_event_group = xEventGroupCreate();
+    if (s_wifi_event_group == NULL) return ESP_ERR_NO_MEM;
+    if (s_sta_netif == NULL) s_sta_netif = esp_netif_create_default_wifi_sta();
+    if (s_ap_netif == NULL) s_ap_netif = esp_netif_create_default_wifi_ap();
+    if (s_sta_netif == NULL || s_ap_netif == NULL) return ESP_ERR_NO_MEM;
+    __atomic_store_n(&s_paired_portal, true, __ATOMIC_RELEASE);
+    return wifi_event_handler_register_once();
+}
+
+esp_err_t wifi_manager_run_paired_portal(void)
+{
+    if (s_wifi_event_group == NULL || s_ap_netif == NULL || s_sta_netif == NULL) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    esp_err_t err = wifi_event_handler_register_once();
+    if (err != ESP_OK) return err;
+
+    uint8_t channel = CONFIG_PORTAL_CHANNEL;
+    wifi_second_chan_t secondary = WIFI_SECOND_CHAN_NONE;
+    (void)esp_wifi_get_channel(&channel, &secondary);
+    wifi_config_t ap = {0};
+    memcpy(ap.ap.ssid, PAIRED_AP_SSID, sizeof(PAIRED_AP_SSID) - 1U);
+    memcpy(ap.ap.password, PAIRED_AP_PASSWORD, sizeof(PAIRED_AP_PASSWORD));
+    ap.ap.ssid_len = sizeof(PAIRED_AP_SSID) - 1U;
+    ap.ap.channel = channel;
+    ap.ap.max_connection = CONFIG_PORTAL_MAX_CONN;
+    ap.ap.authmode = WIFI_AUTH_WPA2_PSK;
+
+    xEventGroupClearBits(s_wifi_event_group, WIFI_CONNECTED_BIT | WIFI_FAIL_BIT | WIFI_PORTAL_SAVED_BIT);
+    s_paired_started = xTaskGetTickCount();
+    err = esp_wifi_set_mode(WIFI_MODE_APSTA);
+    if (err == ESP_OK) err = esp_wifi_set_config(WIFI_IF_AP, &ap);
+    if (err == ESP_OK) err = start_http_server();
+    if (err == ESP_OK) {
+        esp_netif_ip_info_t ip;
+        err = esp_netif_get_ip_info(s_ap_netif, &ip);
+        if (err == ESP_OK) {
+            ESP_LOGI(TAG, "Pulse Wi-Fi setup: SSID=%s IP=" IPSTR, PAIRED_AP_SSID, IP2STR(&ip.ip));
+            EventBits_t bits = xEventGroupWaitBits(s_wifi_event_group, WIFI_PORTAL_SAVED_BIT,
+                                                   pdFALSE, pdFALSE, paired_portal_remaining());
+            err = bits & WIFI_PORTAL_SAVED_BIT ? ESP_OK : ESP_ERR_TIMEOUT;
+        }
+    }
+
+    (void)stop_http_server();
+    (void)esp_wifi_disconnect();
+    esp_err_t restore = esp_wifi_set_mode(WIFI_MODE_STA);
+    if (restore != ESP_OK) err = restore;
+    /* Leave the paired event handling active so STA never auto-connects. */
+    return err;
 }
 
 bool wifi_manager_is_config_portal_mode(void)

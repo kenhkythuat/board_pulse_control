@@ -2,6 +2,7 @@
 #define WIFI_MANAGER_H
 
 #include <stdbool.h>
+#include "esp_err.h"
 #include "driver/gpio.h"
 
 #ifdef __cplusplus
@@ -23,6 +24,9 @@ void wifi_manager_prepare_boot_info(const char *default_ssid,
                                     wifi_manager_boot_info_t *boot_info);
 void wifi_manager_start_sta(const char *ssid, const char *password);
 void wifi_manager_start_config_portal(void);
+/* Uses the running radio; returns with STA disconnected. */
+esp_err_t wifi_manager_run_paired_portal(void);
+esp_err_t wifi_manager_prepare_paired_portal(void);
 bool wifi_manager_is_config_portal_mode(void);
 bool wifi_manager_has_saved_credentials(void);
 bool wifi_manager_request_config_portal_on_next_boot(void);

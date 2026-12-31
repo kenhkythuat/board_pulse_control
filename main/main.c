@@ -15,6 +15,10 @@
 #include "esp_now.h"
 #include "esp_system.h"
 #include "esp_wifi.h"
+#include "esp_check.h"
+#include "esp_event.h"
+#include "esp_netif.h"
+#include "espnow_link.h"
 
 #include "driver/gpio.h"
 #include "hal/gpio_ll.h"
@@ -665,10 +669,12 @@ static esp_err_t set_current_mode(int mode)
         return ESP_ERR_INVALID_ARG;
     }
 
+    esp_err_t err = save_current_mode_to_nvs(mode);
+    if (err != ESP_OK) return err;
     g_current_mode = mode;
     g_mode_enter_tick = xTaskGetTickCount();
     apply_mode_scale(mode);
-    return save_current_mode_to_nvs(mode);
+    return ESP_OK;
 }
 
 static esp_err_t set_mode_multiplier_percent(int mode, int multiplier)
@@ -678,6 +684,8 @@ static esp_err_t set_mode_multiplier_percent(int mode, int multiplier)
         return ESP_ERR_INVALID_ARG;
     }
 
+    esp_err_t err = save_mode_multiplier_to_nvs(mode, multiplier);
+    if (err != ESP_OK) return err;
     g_mode_multipliers[mode - 1] = multiplier;
 
     if (g_current_mode == mode)
@@ -685,7 +693,7 @@ static esp_err_t set_mode_multiplier_percent(int mode, int multiplier)
         apply_mode_scale(mode);
     }
 
-    return save_mode_multiplier_to_nvs(mode, multiplier);
+    return ESP_OK;
 }
 
 static esp_err_t set_mode_timer_sec(int mode, int timer_sec)
@@ -695,8 +703,9 @@ static esp_err_t set_mode_timer_sec(int mode, int timer_sec)
         return ESP_ERR_INVALID_ARG;
     }
 
-    g_mode_timers_sec[mode - 1] = timer_sec;
-    return save_mode_timer_to_nvs(mode, timer_sec);
+    esp_err_t err = save_mode_timer_to_nvs(mode, timer_sec);
+    if (err == ESP_OK) g_mode_timers_sec[mode - 1] = timer_sec;
+    return err;
 }
 
 static esp_err_t set_mode3_auto_switch_enabled(int enabled)
@@ -706,8 +715,9 @@ static esp_err_t set_mode3_auto_switch_enabled(int enabled)
         return ESP_ERR_INVALID_ARG;
     }
 
-    g_mode3_auto_switch_enabled = enabled;
-    return save_mode3_auto_switch_to_nvs(enabled);
+    esp_err_t err = save_mode3_auto_switch_to_nvs(enabled);
+    if (err == ESP_OK) g_mode3_auto_switch_enabled = enabled;
+    return err;
 }
 
 static esp_err_t set_swap_pluse_enabled(int enabled)
@@ -717,8 +727,9 @@ static esp_err_t set_swap_pluse_enabled(int enabled)
         return ESP_ERR_INVALID_ARG;
     }
 
-    g_swap_pluse_enabled = enabled;
-    return save_swap_pluse_to_nvs(enabled);
+    esp_err_t err = save_swap_pluse_to_nvs(enabled);
+    if (err == ESP_OK) g_swap_pluse_enabled = enabled;
+    return err;
 }
 
 // =====================================================
@@ -903,6 +914,110 @@ static void espnow_init_slave(void)
              "ESPNOW ready | node=%d | MAC=%02X:%02X:%02X:%02X:%02X:%02X | ch=%u",
              BOARD_NODE_ID,
              mac[0], mac[1], mac[2], mac[3], mac[4], mac[5], ch);
+}
+
+static TaskHandle_t s_wifi_setup_task;
+static uint32_t s_wifi_setup_status;
+
+static void paired_wifi_setup_task(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        uint32_t token;
+        if (xTaskNotifyWait(0, 0, &token, portMAX_DELAY) != pdTRUE) continue;
+        espnow_link_pause_satellite(true);
+        TickType_t start = xTaskGetTickCount();
+        while (!espnow_link_satellite_is_paused() &&
+               xTaskGetTickCount() - start < pdMS_TO_TICKS(3000)) {
+            vTaskDelay(pdMS_TO_TICKS(20));
+        }
+        esp_err_t err = espnow_link_satellite_is_paused() ?
+                        wifi_manager_run_paired_portal() : ESP_ERR_TIMEOUT;
+        uint32_t state = err == ESP_OK ? PULSE_WIFI_SETUP_DONE : PULSE_WIFI_SETUP_FAILED;
+        __atomic_store_n(&s_wifi_setup_status, token | state, __ATOMIC_RELEASE);
+        espnow_link_pause_satellite(false);
+        ESP_LOGI(TAG, "Pulse Wi-Fi setup finished: %s", esp_err_to_name(err));
+    }
+}
+
+static esp_err_t handle_pulse_config(pulse_config_field_t field, bool write,
+                                     uint32_t *value)
+{
+    if (write && (encoder_is_busy() || g_pending_out_steps != 0 ||
+                  g_pulse.in_count != 0 || g_pulse.out_count != 0)) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (field == PULSE_WIFI_SETUP) {
+        uint32_t current = __atomic_load_n(&s_wifi_setup_status, __ATOMIC_ACQUIRE);
+        if (!write) {
+            *value = current;
+            return ESP_OK;
+        }
+        uint32_t token = *value;
+        if (token == 0 || (token & ~PULSE_WIFI_SETUP_TOKEN_MASK)) return ESP_ERR_INVALID_ARG;
+        if (s_wifi_setup_task == NULL) return ESP_ERR_NOT_SUPPORTED;
+        if ((current & PULSE_WIFI_SETUP_TOKEN_MASK) == token) {
+            *value = current;
+            return ESP_OK;
+        }
+        if ((current & ~PULSE_WIFI_SETUP_TOKEN_MASK) == PULSE_WIFI_SETUP_PENDING) {
+            return ESP_ERR_INVALID_STATE;
+        }
+        *value = token | PULSE_WIFI_SETUP_PENDING;
+        __atomic_store_n(&s_wifi_setup_status, *value, __ATOMIC_RELEASE);
+        xTaskNotify(s_wifi_setup_task, token, eSetValueWithOverwrite);
+        return ESP_OK;
+    }
+    unsigned mode;
+    uint32_t current;
+    if (field >= PULSE_MULTIPLIER_1 && field <= PULSE_MULTIPLIER_3) {
+        mode = (unsigned)field - PULSE_MULTIPLIER_1 + 1U;
+        current = (uint32_t)g_mode_multipliers[mode - 1U];
+        if (write && *value > 100U) return ESP_ERR_INVALID_ARG;
+        if (write && *value != current)
+            return set_mode_multiplier_percent((int)mode, (int)*value);
+    } else if (field >= PULSE_TIMER_1 && field <= PULSE_TIMER_3) {
+        mode = (unsigned)field - PULSE_TIMER_1 + 1U;
+        current = (uint32_t)g_mode_timers_sec[mode - 1U];
+        if (write && *value > 86400U) return ESP_ERR_INVALID_ARG;
+        if (write && *value != current)
+            return set_mode_timer_sec((int)mode, (int)*value);
+    } else if (field == PULSE_MODE) {
+        current = (uint32_t)g_current_mode;
+        if (write && (*value < 1U || *value > MODE_COUNT))
+            return ESP_ERR_INVALID_ARG;
+        if (write && *value != current) return set_current_mode((int)*value);
+    } else if (field == PULSE_AUTO_SWITCH || field == PULSE_SWAP) {
+        current = field == PULSE_AUTO_SWITCH ?
+            (uint32_t)g_mode3_auto_switch_enabled : (uint32_t)g_swap_pluse_enabled;
+        if (write && *value > 1U) return ESP_ERR_INVALID_ARG;
+        if (write && *value != current)
+            return field == PULSE_AUTO_SWITCH ?
+                set_mode3_auto_switch_enabled((int)*value) :
+                set_swap_pluse_enabled((int)*value);
+    } else {
+        return ESP_ERR_INVALID_ARG;
+    }
+    *value = current;
+    return ESP_OK;
+}
+
+static esp_err_t start_paired_radio(void)
+{
+    ESP_RETURN_ON_ERROR(esp_netif_init(), TAG, "netif init");
+    ESP_RETURN_ON_ERROR(esp_event_loop_create_default(), TAG, "event loop init");
+    wifi_init_config_t config = WIFI_INIT_CONFIG_DEFAULT();
+    ESP_RETURN_ON_ERROR(esp_wifi_init(&config), TAG, "Wi-Fi init");
+    esp_err_t portal_err = wifi_manager_prepare_paired_portal();
+    if (portal_err != ESP_OK) {
+        ESP_LOGW(TAG, "Pulse Wi-Fi portal unavailable: %s", esp_err_to_name(portal_err));
+    }
+    ESP_RETURN_ON_ERROR(esp_wifi_set_storage(WIFI_STORAGE_RAM), TAG, "Wi-Fi storage");
+    ESP_RETURN_ON_ERROR(esp_wifi_set_mode(WIFI_MODE_STA), TAG, "Wi-Fi mode");
+    ESP_RETURN_ON_ERROR(esp_wifi_start(), TAG, "Wi-Fi start");
+    ESP_RETURN_ON_ERROR(esp_wifi_set_ps(WIFI_PS_NONE), TAG, "Wi-Fi power save");
+    espnow_link_set_config_handler(handle_pulse_config);
+    return espnow_link_start(true);
 }
 
 // =====================================================
@@ -1514,65 +1629,23 @@ void app_main(void)
 
     ESP_LOGI(TAG, "System start");
 
-    if (!build_runtime_topics())
-    {
-        return;
-    }
-
-    wifi_manager_init();
     load_mode_config_from_nvs();
-
-    s_rx_queue = xQueueCreate(16, sizeof(rx_event_t));
-    if (s_rx_queue == NULL)
-    {
-        ESP_LOGE(TAG, "Create rx queue failed");
-        return;
-    }
-
     gpio_init_all();
     led_init();
-    config_button_init();
     xTaskCreatePinnedToCore(output_drain_task, "output_drain_task", 2048, NULL, 10, &s_output_drain_task_handle, CORE_ENCODER);
-
-    wifi_manager_boot_info_t wifi_boot = {0};
-    wifi_manager_prepare_boot_info(WIFI_SSID, WIFI_PASSWORD, &wifi_boot);
-
-    if (wifi_manager_check_hold_low_ms(CONFIG_BUTTON_GPIO, CONFIG_BUTTON_HOLD_MS))
-    {
-        ESP_LOGW(TAG, "Boot button held low, forcing WiFi config portal");
-        ESP_ERROR_CHECK(wifi_manager_request_config_portal_on_next_boot() ? ESP_OK : ESP_FAIL);
-        restart_for_wifi_config();
-    }
 
     ESP_ERROR_CHECK(gpio_isr_handler_add(ENC_A, encoder_isr, NULL));
     ESP_ERROR_CHECK(gpio_isr_handler_add(ENC_B, encoder_isr, NULL));
 
-    if (wifi_boot.portal_mode)
-    {
-        ESP_LOGW(TAG, "Starting WiFi config portal");
-        wifi_manager_start_config_portal();
-        xTaskCreatePinnedToCore(config_button_task, "config_button_task", 3072, NULL, 2, NULL, CORE_NET);
-        return;
-    }
-
-    wifi_manager_start_sta(wifi_boot.ssid, wifi_boot.password);
-    wifi_manager_wait_connected();
-
-    espnow_init_slave();
-
-    thingsboard_client_init(
-        s_cfg.mqtt_uri,
-        s_cfg.mqtt_user,
-        s_cfg.mqtt_pass,
-        s_cfg.mqtt_client_id);
-    thingsboard_client_configure_telemetry_topic();
-    thingsboard_client_set_message_callback(tbmq_message_callback);
-    thingsboard_client_subscribe(s_tbmq_cmd_topic, 1);
-
     xTaskCreatePinnedToCore(encoder_maint_task, "encoder_maint_task", 3072, NULL, 8, NULL, CORE_ENCODER);
-    xTaskCreatePinnedToCore(rx_task, "rx_task", 4096, NULL, 4, NULL, CORE_NET);
-    xTaskCreatePinnedToCore(keep_alive_task, "keep_alive_task", 3072, NULL, 3, NULL, CORE_NET);
-    xTaskCreatePinnedToCore(config_button_task, "config_button_task", 3072, NULL, 2, NULL, CORE_NET);
+    if (xTaskCreate(paired_wifi_setup_task, "pulse_wifi_setup", 4096, NULL, 4,
+                    &s_wifi_setup_task) != pdPASS) {
+        ESP_LOGW(TAG, "Pulse Wi-Fi setup task unavailable");
+    }
+    ret = start_paired_radio();
+    if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "Paired ESP-NOW unavailable: %s", esp_err_to_name(ret));
+    }
 }
 
 
